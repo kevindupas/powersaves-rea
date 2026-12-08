@@ -159,3 +159,15 @@ Sonde en lecture seule (`crates/powersaves`, exemples `probe`, `romdiag`, `spiid
 - Datasheet ST/Micron M45PE40
 - hidapi @2df47a9 : `mac/hid.c`
 - PKHeX.Core : `SaveUtil.SIZE_G5RAW`
+
+## 7. Lecture d'une carte infrarouge par rembourrage (réussie)
+
+Constaté sur le matériel (Mac Apple Silicon, PowerSaves, cartouche Pokémon Noir IRBF), décembre 2026.
+
+- ✅ **Rembourrage** : la puce IR consomme `00` puis relaie la suite à la FLASH après un délai (~60 µs) que la PowerSaves ne respecte pas. En intercalant des `FF` (`[00, FF × n, commande]`), une partie des commandes arrive alignée. `[00, FF, FF, 9F]` a renvoyé le vrai ID JEDEC `20 40 13` (ST M45PE40) environ une fois sur 15.
+- ✅ Les autres commandes arrivent **décalées de quelques bits** : la réponse est du bruit (surtout `00…` ou `7F FF FF…`), parfois une autre vraie zone de la save (adresse mal reçue, de façon répétable).
+- ✅ **Lecture rapide `0B`** (`[00, FF × 3, 0B, a, b, c, FF]`) : jusqu'à ~12 % des lectures exactes, sur toute leur longueur (testé jusqu'à 24 Ko).
+- ⚠️ **Fenêtres de bits** : la FLASH peut prendre n'importe quelle fenêtre de 8 bits de la commande pour un octet de commande. `03` décalé d'un bit donne `06` (Write Enable) ; un octet d'adresse `02` donne « page program ». Sans rembourrage, `00 9F` contient la fenêtre `02` et `05` la fenêtre `0A`.
+- **Verrou d'écriture** (crate `powersaves`) : une commande dont une fenêtre forme une écriture (`02`, `0A`, `DB`, `D8`, `C7`) n'est envoyée qu'après `lock_writes` (réinitialisation de la carte et 300 `04` rembourrés) et tant qu'aucune fenêtre `06` n'est partie depuis. Liste blanche : `9F`, et rembourrés `9F`, `03 a b c`, `0B a b c FF`, `04`.
+- ✅ **Save complète** (`examples/irsave.rs`) : 22 segments de 24 Ko qui se recouvrent. Phase A (verrou fermé : pas de `06`) puis phase B (pas de fenêtre d'écriture). Un segment est validé vu deux fois et identique, sur le recouvrement, à ses voisins déjà validés (ancrage) ; sinon par nette majorité. Résultat : 512 Ko en 18 min, **identiques au backup Checkpoint** (SHA-256 `bde6adcc…`).
+- Écriture : non tentée. Elle demanderait `06` puis des commandes d'écriture alignées, avec le même décalage de bits : à étudier à part, avec la règle d'or (deux lectures identiques, sauvegarde horodatée, vérification page par page, relecture complète).
