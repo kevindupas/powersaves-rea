@@ -53,8 +53,32 @@ du rapport (**N**), puis appelle la fonction RAM **0x20000440** avec N. Cette fo
 
 Donc : rapport `[99, N]`, puis N Ko de firmware brut en paquets de 64 octets. **Aucune signature,
 aucun chiffrement, aucune somme de contrôle.** Taille du firmware Datel v1.55 : N = 11.
-(Les rapports du logiciel commencent par `99 44 46 55` : 0x44 = 68 serait N ? **à vérifier** dans le
-logiciel avant d'envoyer quoi que ce soit ; ne rien supposer.)
+
+Détails relus dans le désassemblage (décembre 2026, étape 1) :
+
+- Seul l'octet 0 (`0x99`) est testé ; N = octet 1, sans borne. Les octets 2 à 63 sont ignorés.
+  Avant l'appel, l'endpoint OUT 1 est réarmé (64 octets) et les interruptions coupées.
+- Fin = `*(0x20000544)` (0x08000000) + N × 1024. Effacement : attente BSY (délai 0xB0000 tours),
+  MER, STRT, attente, MER retombe. Erreurs d'effacement non vérifiées.
+- Boucle de réception : lit `USB_ISTR` (0x40005C44) ; si CTR et EP_ID = 1, et `EP1R.CTR_RX`, efface
+  CTR_RX, lit `COUNT_RX` dans la BTABLE, copie le paquet de la PMA vers le tampon, puis programme
+  **4 octets par 4 octets** (deux demi-mots, PG) à l'adresse courante. Un paquet dont la longueur
+  n'est pas multiple de 4 est arrondi au-dessus (octets de reste du tampon). Erreurs PGERR et
+  WRPRTERR non vérifiées. Le test de fin est fait **après chaque paquet entier** : les paquets
+  suivants sont ignorés (redémarrage).
+- Après la fin : LOCK, coupure du pull-up USB (BCDR.DPPU), attente d'environ 16 M tours, reset.
+- Conséquence : il faut envoyer une image complétée à N × 1024 octets (remplissage `FF`), en
+  rapports de sortie de 64 octets de données (65 avec l'identifiant de rapport 0 côté hidapi).
+- **N trop grand** (par exemple `99 44 …` → N = 68, fin à 0x08011000) : l'écriture déborderait de la
+  flash de 32 Ko. Ne jamais envoyer N > 32.
+- **Logiciel Datel v1.55 (`PowerSaves3DS.exe`, appli JUCE)** : aucune construction de rapport `0x99`
+  trouvée (les rapports sont bâtis par `movw $0xCC00, -0x50(%ebp)` : commandes 0x02, 0x04, 0x06, 0x08,
+  0x09, 0x10, 0x11, 0x12, 0x30 et 0x13–0x15 par variable) ; l'image du firmware n'est référencée par
+  aucune adresse absolue ; pas de chaîne « DFU ». Le logiciel v1.55 ne semble donc pas utiliser cette
+  mise à jour. L'origine de `99 44 46 55` (« \x99DFU », ancienne doc) reste inconnue. Sans
+  importance pour nous : le gestionnaire du firmware est lu en entier, c'est lui qui recevra notre
+  premier envoi ; et pour remettre le firmware Datel, c'est notre outil qui l'enverra (`99 0B` +
+  l'image réextraite localement).
 
 ### Risques
 
@@ -65,13 +89,143 @@ logiciel avant d'envoyer quoi que ce soit ; ne rien supposer.)
 
 ## 5. À faire (dans l'ordre)
 
-1. Lire dans le désassemblage : périphériques GPIO utilisés (littéraux vus : GPIOA 0x48000000,
-   GPIOB 0x48000400, GPIOF 0x48001400), brochage vers la fente cartouche (bus ROM, /CS ROM, /CS SPI,
-   horloge, reset), SPI matériel ou logiciel, descripteurs USB (VID/PID à l'offset 0x25E0 de l'image),
-   format exact des rapports HID (commandes 0x02, 0x08, 0x09, 0x10–0x15, 0x20, 0x30, 0x99).
-2. Vérifier l'octet N du protocole de mise à jour et la taille des paquets dans le logiciel Datel.
+1. ~~Lire dans le désassemblage : brochage, SPI, descripteurs USB, format des rapports HID.~~ Fait :
+   section 6.
+2. ~~Vérifier l'octet N et la taille des paquets.~~ Fait côté firmware (section 4). Côté logiciel
+   Datel : pas d'envoi `0x99` trouvé, voir section 4.
 3. Repérer BOOT0 (fiche technique) et préparer le filet de secours.
 4. Écrire le firmware (Rust, embassy-stm32 ou équivalent), même protocole USB que
    `crates/powersaves`, avec le délai ~60 µs après `00` (cartes IR), et la commande `99 N`.
 5. Outil d'envoi dans la crate `powersaves` (hors liste blanche lecture seule : module séparé,
    confirmation explicite), puis plugin dans l'appli.
+
+## 6. Analyse détaillée du firmware Datel v1.55 (étape 1, décembre 2026)
+
+Image : 0x2B88 octets, SHA-256 `17b24cbf16a016d794c47aca462c8b7257520619ea4c9ec39070a1d88ddc357c`
+(octets 0x64AD88–0x64D910 de `PowerSaves3DS.exe`). Adresses ci-dessous : en flash (0x08……) ou en
+RAM (0x20……). Code C compilé avec la bibliothèque ST « Standard Peripheral » et la pile USB device
+ST (structures `GPIO_InitTypeDef`, `USBD_HandleTypeDef`).
+
+### 6.1 Horloge et démarrage
+
+- `SystemInit` (0x08000324) : HSI48 allumé (RCC_CR2.HSI48ON), SYSCLK = HSI48 (48 MHz), FLASH_ACR =
+  0x11 (prefetch, 1 état d'attente). Pas de quartz.
+- USB : horloge du périphérique USB et du CRS activées (APB1 bits 23 et 27), CRS synchronisé sur le
+  SOF USB (CFGR.SYNCSRC = 2), AUTOTRIMEN et CEN (fonctions 0x08000F58–0x08000FAC).
+- `main` (0x0800028C) : horloges GPIOA/B/C/F, **toutes les broches en analogique** (GPIOA 0–7,
+  GPIOB, GPIOC, GPIOF), puis **PB8 en sortie à 1**, SYSCFG.MEM_MODE = 3 (SRAM en 0, vecteurs copiés),
+  `USBD_Init`, puis boucle vide : tout se passe en interruption USB (IRQ 31, 0x080003D4).
+- SYSCFG.PA11_PA12_RMP n'est pas mis : l'USB fonctionne quand même sur ce boîtier.
+- Les options (option bytes) ne sont jamais touchées (pas de clé OPTKEYR dans l'image).
+- PA13/PA14 (SWD) ne sont jamais reconfigurées : le SWD reste utilisable pendant que le firmware
+  tourne.
+
+### 6.2 Brochage (tout en GPIO, aucun SPI matériel, aucun timer)
+
+| Broche MCU | Patte TSSOP-20 (à vérifier, DS10050) | Rôle déduit |
+|---|---|---|
+| PA0–PA7 | 6–13 | bus de données cartouche D0–D7 (écrit d'un bloc via ODR, octet = D7…D0) |
+| PA7 | 13 | aussi **MOSI** de la puce de save (= D7) |
+| PA6 | 12 | aussi **MISO** de la puce de save (= D6) |
+| PB1 | 14 | **CLK** cartouche (bus ROM et SCK de la save) |
+| PF0 | 2 | **/CS1** (ROM), actif bas |
+| PF1 | 3 | **/CS2** (puce de save SPI), actif bas |
+| PB8 | 1 (BOOT0/PB8) | **alimentation de la cartouche**, active à 0 (1 au démarrage et en `0x10`) |
+| PA11/PA12 | 17/18 | USB |
+| PA13/PA14 | 19/20 | SWD (non utilisées) |
+
+- Correspondance PAn = Dn : déduite de l'écriture d'octet entier dans ODR (les en-têtes ROM lus
+  sont justes, donc aucune permutation).
+- /RES de la cartouche n'est piloté par aucune broche : la remise à zéro passe par la coupure
+  d'alimentation (PB8).
+- **PB8 est aussi BOOT0** : si la patte 1 est bien BOOT0/PB8 (à vérifier dans DS10050), le circuit
+  d'alimentation de la cartouche est branché dessus. À mesurer avant de compter sur BOOT0 comme
+  filet de secours (niveau au repos, résistance de tirage).
+- Vitesse GPIO : 50 MHz (« level 3 ») pour les sorties.
+
+### 6.3 SPI logiciel (puce de save), fonction 0x0800085C
+
+Mode 0, MSB d'abord, sans aucun délai. Par bit : CLK à 0 ; MOSI = bit ; CLK à 1 ; lecture de MISO
+(PA6). Environ 25 cycles par bit à 48 MHz, soit **~2 MHz**, constant. Rien n'attend après l'octet
+`00` des cartes infrarouges : c'est la cause de l'échec de lecture (section 7 du protocole).
+
+### 6.4 Bus ROM (NTR/CTR)
+
+- Écriture d'un octet (0x080007F4) : PA0–7 en sortie, puis par octet : CLK à 0, ODR = octet, CLK à
+  1 ; PA0–7 repassent en entrée à la fin.
+- Lecture d'un octet : CLK à 0, lecture de IDR (PA0–7), CLK à 1.
+- **Aucune attente de latence** après la commande NTR (`0x13`) : d'où le préambule `00 FF…` et
+  l'en-tête décalé observés.
+- `0x14` (CTR) et `0x30` : après la commande, coups d'horloge jusqu'à ce que **D0 passe à 1**. En
+  `0x30`, toutes les 0x200 octets de réponse : 4 coups d'horloge puis la même attente sur D0.
+  Ces attentes n'ont **aucun délai maximal** (blocage possible sans cartouche).
+
+### 6.5 USB
+
+- Appareil : USB 2.0 pleine vitesse, classe 0, EP0 de 64 octets, **VID 0x1C1A, PID 0x03D5**,
+  bcdDevice 0x0200, chaînes 1 « Datel », 2 « 3DS Powersaves », 3 numéro de série tiré de l'UID
+  (0x1FFFF7AC–0x1FFFF7B4, comme la pile ST), langue 0x0409.
+- Configuration (41 octets) : 1 interface, auto-alimenté (0xC0), 100 mA. Interface HID (classe 3,
+  sans sous-classe), 2 endpoints : **0x81 IN interrupt 64 octets, 1 ms** et **0x01 OUT interrupt
+  64 octets, 1 ms**. Descripteur HID 1.11, pays 0.
+- Descripteur de rapport (25 octets) :
+  `06 00 FF 09 01 A1 01 15 00 26 FF 00 75 08 95 40 09 01 81 00 09 01 91 00 C0`
+  (page vendeur 0xFF00, 64 octets en entrée, 64 en sortie, sans identifiant de rapport).
+- Requêtes de classe : GET/SET_IDLE, GET/SET_PROTOCOL gérées (variables 0x200006BC–0x200006C8).
+
+### 6.6 Format des rapports (gestionnaire OUT 0x08000AA4, IN 0x080008C8)
+
+Rapport OUT de 64 octets (le `0x00` d'identifiant ajouté par hidapi ne passe pas sur le fil) :
+
+| Octet | Contenu |
+|---|---|
+| 0 | commande |
+| 1–2 | longueur de la commande (u16 LE), mémorisée en 0x200006CC |
+| 3–4 | longueur de la réponse (u16 LE), mémorisée en 0x200006D0 |
+| 5–63 | 59 premiers octets de la commande |
+
+- **Commande sur plusieurs rapports : gérée** pour `0x13`, `0x14`, `0x15`, `0x30`. Tant qu'il reste
+  des octets de commande, l'état (0x200006C0) garde le code, et chaque rapport OUT suivant fournit
+  **64 octets bruts** de commande (sans en-tête). /CS reste actif pendant toute la commande.
+- Réponse : par rapports IN de 64 octets. Le premier est envoyé à la fin de la commande, les
+  suivants depuis l'interruption « IN terminé ». Le dernier rapport est complété par le reste du
+  tampon (octets sans signification au-delà de la longueur demandée).
+- **/CS retombe à la fin de chaque commande** (dernier octet de réponse envoyé, ou tout de suite si
+  la réponse est vide). Une commande = une sélection de puce.
+- Tant que l'état n'est pas revenu à 0, un rapport OUT est pris comme suite de commande, même s'il
+  commence par un code : d'où l'obligation de lire toute la réponse (ou de vider la file) avant la
+  commande suivante.
+
+| Code | Effet dans le firmware |
+|---|---|
+| `0x02` TEST | réponse de 64 octets : `41 70 70` (« App ») puis le reste du tampon IN |
+| `0x08`, `0x09` | coupe le pull-up USB (BCDR.DPPU) puis reset (AIRCR) |
+| `0x10` | coupe la cartouche : PA0–7, GPIOB (sauf PB8), GPIOC, GPIOF en analogique, PB8 = 1 |
+| `0x11`, `0x12`, `0x20` | **identiques** : PB8 = 0 (alimentation), /CS1 = /CS2 = 1, CLK = 1 en sortie, PA0–7 en entrée |
+| `0x13` NTR | /CS1 = 0, commande sur le bus ROM, lecture de la réponse sans attente |
+| `0x14` CTR | idem, avec attente de D0 = 1 avant la réponse |
+| `0x30` | lecture CTR par blocs de 0x200 avec attente de D0 entre les blocs |
+| `0x15` SPI | /CS2 = 0, PA7 en sortie, commande puis réponse en lisant avec `FF` envoyé |
+| `0x16` | comme `0x15`, puis envoie `FF` jusqu'à ce que le **bit 0 lu soit 0** (attente WIP) avant la réponse |
+| `0x17` | comme `0x15` |
+| `0x99` | mise à jour du firmware (section 4) |
+| autres | ignorés (l'endpoint est simplement réarmé) |
+
+Défauts du firmware Datel à ne pas reproduire :
+- `0x16`/`0x17` avec une réponse non vide : le gestionnaire IN ne les traite pas, l'état reste
+  bloqué (plus aucune commande, même `0x08`, jusqu'au débranchement). Utilisables seulement avec
+  une réponse vide.
+- Attentes sans délai maximal (D0, WIP).
+- Commandes et réponses traitées dans l'interruption USB.
+
+### 6.7 Ce que ça implique pour notre firmware
+
+- Même VID/PID, mêmes descripteurs, même format de rapport et même machine à états (commandes sur
+  plusieurs rapports, /CS par commande) : `crates/powersaves`, powerslaves et nabu.tools marchent
+  sans changement.
+- SPI : ajouter l'attente après le premier octet quand il vaut `00` (cartes IR, ~60 µs, à régler),
+  et pouvoir ralentir l'horloge (1 MHz pour l'octet `00`, GBATEK).
+- Délais maximaux partout (D0, WIP), et `0x16` corrigé.
+- Garder `0x99 N` avec le même format (N ≤ 32), pour que les mises à jour suivantes passent par
+  l'USB et qu'on puisse remettre le firmware Datel.
+- Ne pas toucher aux option bytes, ni à PA13/PA14 (SWD).
