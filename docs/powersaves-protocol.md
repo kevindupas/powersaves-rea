@@ -46,11 +46,11 @@ Source : kitlith/powerslaves @8257bac (`powerslaves.c`, `powerslaves.h`, licence
   - Le firmware renvoie parfois plus d'octets que demandé, et un rapport de 64 octets après `TEST` même avec une réponse vide.
   - Il faut **vider la file d'entrée** avant chaque commande (constaté par nabu.tools).
 - ✅ Lecture SPI : `[0x03, adr2, adr1, adr0]` avec une réponse de **32 Ko maximum par requête** (la longueur est sur 16 bits). nabu.tools lit par blocs de 4 Ko.
-- ❓ **Commande de plus de 59 octets** (ce qu'il faut pour écrire une page de 256 octets : 4 + 256 = 260 octets) :
-  - le champ longueur sur 16 bits laisse penser que la PowerSaves accepte une commande répartie sur plusieurs rapports ;
-  - **aucun code public ne le fait** ;
-  - powerslaves n'a même pas de contrôle de borne.
-- ❓ Le CS (sélection de puce) reste-t-il actif pendant toute une commande, et retombe-t-il entre deux commandes ? C'est nécessaire pour `WREN` puis écriture.
+- ✅ **Commande de plus de 59 octets** (ce qu'il faut pour écrire une page de 256 octets : 4 + 256 = 260 octets) : gérée par le firmware Datel v1.55 pour `0x13`, `0x14`, `0x15` et `0x30` (lu dans le désassemblage, `docs/powersaves-firmware.md` section 6.6) :
+  - le premier rapport porte l'en-tête et les 59 premiers octets ;
+  - chaque rapport suivant apporte **64 octets bruts** de commande, sans en-tête, jusqu'à la longueur annoncée ;
+  - aucun code public ne s'en sert (powerslaves n'a même pas de contrôle de borne).
+- ✅ **Le CS reste actif pendant toute une commande et retombe à la fin de chacune** (après le dernier octet de réponse, ou tout de suite si la réponse est vide). Une commande = une sélection de puce : `WREN` puis écriture se font en deux commandes, comme l'exige la FLASH. Source : même section 6.6.
 - ✅ **Aucun projet public n'écrit une save DS via la PowerSaves.** Les deux qui en parlent s'arrêtent avant :
   - powerslaves : `savetool.c` → « UNIMPLEMENTED » ;
   - nabu.tools : `writeSave` → « not yet implemented ».
