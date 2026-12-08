@@ -123,6 +123,28 @@ Uniquement des commandes **en lecture**, jusqu'à ce que tout soit validé :
    - les commandes de plus de 59 octets ;
    - le délai maximal sur WIP.
 
+## 6. Résultats sur le matériel (8 décembre 2026)
+
+Sonde en lecture seule (`crates/powersaves`, exemples `probe`, `romdiag`, `spiid`) :
+
+- ✅ macOS (Apple Silicon) : la PowerSaves s'ouvre sans droits root ni autorisation, en mode non exclusif.
+- ✅ Réponse à `TEST` : `41 70 70 …` (« App »).
+- **Cartouche Pokémon Noir (FR, IRBF)** :
+  - ID de puce ROM : `C2 FF 01 C0` ;
+  - en-tête renvoyé avec un préambule : un `00` puis 64 `FF`, puis l'en-tête **décalé d'un octet**, dont les 0x40 premiers octets (titre, code de jeu) reviennent en `FF`. Le reste de l'en-tête est cohérent (tables FNT/FAT, réglages de lecture, icône) ;
+  - SPI :
+    - `9F` sans préfixe → `4F FF FF` ;
+    - `[00, 9F]` → `4F FF FF` aussi (sur 4 octets : `4F 00 00 00`) ;
+    - `[00, 05]` → `02`.
+  - **La puce de save ne répond pas** : le préfixe infrarouge ne passe pas par la PowerSaves (probablement faute du délai après `00`). La sonde s'est arrêtée là : aucune lecture de la save.
+- **Cartouche 3DS (sans infrarouge)** :
+  - ID de puce ROM : `AE F0 C9 90` ;
+  - `9F` → `C2 22 14` (Macronix, 1 Mo), stable sur deux lectures ;
+  - `05` → `01`.
+  - **Le SPI de la PowerSaves fonctionne** sur une carte normale.
+
+**Conclusion** : la PowerSaves ne permet pas d'accéder à la save des cartes infrarouges (Noir/Blanc, Noir 2/Blanc 2). Le projet garde Checkpoint pour la cartouche, avec récupération et dépôt automatiques des saves par FTP (ftpd sur la 3DS). Le crate `powersaves` reste en lecture seule.
+
 ## Sources
 
 - kitlith/powerslaves @8257bac (MIT) : https://github.com/kitlith/powerslaves
