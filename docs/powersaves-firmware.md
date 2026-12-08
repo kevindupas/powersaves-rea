@@ -86,6 +86,15 @@ Détails relus dans le désassemblage (décembre 2026, étape 1) :
   applicatif : récupération uniquement par le chargeur ST (BOOT0).
 - Notre firmware doit garder une commande de mise à jour équivalente (même format `99 N`) pour que les
   mises à jour suivantes passent par l'USB, et que le logiciel Datel puisse remettre son firmware.
+- **Piste à vérifier dans RM0091 (et AN2606) : « empty check » des STM32F04x.** Si le premier mot de
+  la flash vaut `FFFFFFFF`, la puce démarrerait d'elle-même sur le chargeur ST (DFU USB), sans
+  BOOT0. Un envoi coupé avant l'écriture du premier mot retomberait donc tout seul en DFU.
+  - Pour en profiter, notre outil et notre gestionnaire `0x99` doivent écrire le **premier paquet
+    (table des vecteurs) en dernier**.
+  - Le chargeur Datel écrit dans l'ordre (0x08000000 d'abord) : le premier flash n'en profite pas,
+    seulement nos propres mises à jour ensuite.
+  - À confirmer aussi : conditions exactes (option bytes nBOOT0/nBOOT_SEL, niveau de BOOT0/PB8), et
+    si la vérification a lieu à chaque reset ou seulement à la mise sous tension.
 
 ## 5. À faire (dans l'ordre)
 
