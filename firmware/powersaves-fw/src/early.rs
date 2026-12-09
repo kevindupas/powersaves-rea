@@ -10,7 +10,9 @@
 //! 3. sceau absent ou CRC fausse : si le chargeur ST peut prendre la main (protection différente du
 //!    niveau 2, identifiant 0xA1, comme `ps_proto::boot::net_allowed`), copie en RAM d'une routine
 //!    autonome qui efface la page 0 (mot 0 = FFFFFFFF, empty check) puis lance `OBL_LAUNCH`. Sinon,
-//!    démarrage normal (rien de mieux à faire).
+//!    démarrage normal (rien de mieux à faire) ;
+//! 4. avant de rendre la main : si la parité RAM est active (option byte `RAM_PARITY_CHECK` à 0),
+//!    toute la RAM est mise à zéro, sinon la première lecture de RAM jamais écrite lève une NMI.
 //!
 //! La routine copiée en RAM n'appelle rien et ne lit pas la flash hors du mot 0 : effacer la page 0
 //! pendant qu'on exécute depuis la flash bloquerait le bus puis exécuterait des `FF`.
@@ -73,7 +75,23 @@ __pre_init:
     ldr r1, [r0, #4]
     cmp r1, r2
     bne 9f
-8:  bx r12
+    @ Parité RAM active (OBR bit 14 = 0) : RAM mise à zéro avant tout usage. Sinon, la première
+    @ lecture d'un octet jamais écrit depuis la mise sous tension (pile, memcpy) lève une NMI, et
+    @ boot::fault redémarre en boucle (RM0091, SRAM embarquée : initialiser toute la SRAM). Parité inactive :
+    @ rien n'est touché (boot::STATE doit survivre au reset).
+8:  ldr r1, =0x4002201C
+    ldr r1, [r1]
+    lsls r1, r1, #17
+    bmi 0f
+    movs r1, #1
+    lsls r1, r1, #29
+    ldr r2, =0x20001800
+    movs r3, #0
+7:  str r3, [r1]
+    adds r1, r1, #4
+    cmp r1, r2
+    blo 7b
+0:  bx r12
 
     @ Image incomplète ou abîmée.
 9:  ldr r1, =0x4002201C

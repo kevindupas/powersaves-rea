@@ -354,9 +354,14 @@ Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être min
   - le filet n'efface **rien** (simple reset) si le chargeur ST ne pourrait pas prendre la main :
     protection en lecture niveau 2 (`RDPRT` = 11, chargeur désactivé) ou identifiant à 0x1FFFF6A6
     différent de 0xA1 (0x1FFFF6A6 est l'identifiant du chargeur, pas sa version : égalité stricte) ;
-  - parité RAM active (option byte `RAM_PARITY_CHECK` à 0) : la RAM non initialisée n'est jamais
-    lue (une erreur de parité lève une NMI), le compteur ne dépasse pas 2 et le filet automatique
-    est hors service. À lire par `0xE0` dès que le bootstrap tourne.
+  - parité RAM active (option byte `RAM_PARITY_CHECK` à 0) : une lecture d'un octet jamais écrit
+    depuis la mise sous tension lève une NMI. `__pre_init` met alors toute la RAM à zéro avant de
+    rendre la main (RM0091 : initialiser toute la SRAM) ; sans cela, la pile et `memcpy` liraient
+    de la RAM jamais écrite et la NMI ferait redémarrer en boucle, sans USB et sans filet (trouvé
+    par la revue avant le premier envoi ; firmware Datel insensible : sa NMI ne fait rien). Le
+    compteur, remis à zéro, ne dépasse pas 2 et le filet automatique est hors service. Parité
+    inactive : RAM non touchée (le compteur doit survivre). À lire par `0xE0` dès que le bootstrap
+    tourne.
 - **vérification de l'image au démarrage** (`src/early.rs`, `ps_proto::seal`) : l'image se termine
   par un sceau de 8 octets (`SEAL` + CRC32 zlib de tout ce qui précède, ajouté par
   `emu/check.sh`). Avant même l'initialisation de la RAM, `__pre_init` (assembleur, placé juste
@@ -366,7 +371,7 @@ Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être min
   filet est autorisé (mêmes conditions que plus haut), il copie en RAM une routine autonome qui
   efface la page 0 puis lance `OBL_LAUNCH` → chargeur ST. Le chargeur Datel écrivant dans l'ordre,
   tout ce chemin (vecteurs, `bl __pre_init` en tête de `Reset`, `__pre_init`, routine) est en
-  place après **9 paquets** sur 201 : un envoi Datel interrompu au-delà (blocage du chargeur Datel,
+  place après **9 paquets** sur 208 : un envoi Datel interrompu au-delà (blocage du chargeur Datel,
   §4) se récupère en débranchant puis rebranchant la PowerSaves (le chargeur ST DFU apparaît :
   0483:DF11). **Reste un créneau sans récupération : un blocage pendant les paquets 1 à 8**
   (~512 octets, ~4 % de l'envoi, moins d'un dixième de seconde) laisse une puce qui ne démarre ni
@@ -415,7 +420,7 @@ donc `ps_proto::boot` (surveillance du démarrage et filet) tel quel.
 | Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR`, aucun `bl`/`blx` du chemin de mise à jour (en RAM) vers la flash | relecture du désassemblage de l'image finale |
 | USB | `firmware/hosttest` : les vrais `hid.rs` et `usbdev.rs` derrière un faux bus, réponses aux requêtes de contrôle comparées octet par octet à celles relevées dans l'image Datel (périphérique, configuration, HID, rapport, chaînes, GET_STATUS, requêtes HID, resets de bus et SET_CONFIGURATION ; constantes relues dans `fw.bin` quand il est donné) | émulation de l'init jusqu'à l'USB (`emu/trace_init.py`, trace des registres relue face à celle de Datel) |
 | Vérification au démarrage | tests de `ps_proto::seal` (CRC de référence zlib, chaque octet modifié détecté) ; `check.sh` : sceau, placement (`__pre_init` à 0x080000C0, chemin critique dans les 9 premiers paquets), aucun appel ni saut hors du code de démarrage, aucun accès à la pile, `Reset` de cortex-m-rt (figé en 0.7.7) limité à r0–r3, routine copiée autonome | émulation de `bootstrap.bin` : image complète intacte et retour de `__pre_init` (toutes protections) ; envoi Datel coupé après 9 à 200 paquets, octet abîmé, sceau absent, mot 0 à moitié écrit → page 0 effacée depuis la RAM puis `OBL_LAUNCH` ; niveau 2 ou chargeur inconnu → retour de `__pre_init`, rien d'effacé. Mutations faites à la main (pas rejouées par le script) : CRC ignorée, routine exécutée depuis la flash, `push` remis → détectées. Non modélisé : flash occupée (BSY jamais levé dans l'émulation) |
-| Filet | tests de `ps_proto::boot` (compteur, fenêtre, 2 resets minimum, filet autorisé) | émulation du vrai démarrage de `bootstrap.bin` (drapeaux de reset, RAM non initialisée préchargée, parité RAM) et du filet : page 0 seule effacée au 3e échec ; rien d'effacé en niveau 2, avec un chargeur inconnu, après POR/OBL |
+| Filet | tests de `ps_proto::boot` (compteur, fenêtre, 2 resets minimum, filet autorisé) | émulation du vrai démarrage de `bootstrap.bin` (drapeaux de reset, RAM non initialisée préchargée, parité RAM ; avec la parité active, suivi de chaque octet de RAM : RAM entière mise à zéro, aucune lecture d'octet jamais écrit jusqu'à la boucle principale, mutations vérifiées) et du filet : page 0 seule effacée au 3e échec ; rien d'effacé en niveau 2, avec un chargeur inconnu, après POR/OBL |
 | Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés ; pour le firmware : aucun bloquant, 10 points corrigés, puis une 2e revue : 4 importants et 8 mineurs traités, voir l'historique git) |
 
 Répétition générale possible : renvoyer l'image Datel elle-même par `0x99` (touche la flash : go
@@ -447,8 +452,9 @@ chemin d'envoi, limité à `TEST`, `0xE0` et `99`), et outil `cargo run --exampl
 4. firmware Datel : `--retour-datel` obligatoire (SHA-256 du v1.55 vérifié, copie dans
    `backups/powersaves/`) ; firmware open source : flash actuelle lue deux fois, comparée, sauvegardée ;
 5. confirmation : taper exactement `FLASHER <8 premiers caractères du SHA-256>` (liée à l'image) ;
-6. juste avant : réidentification (doit être le firmware affiché), 100 ms de silence ; Ctrl-C et
-   SIGTERM ignorés, veille empêchée (`caffeinate`) ; `99 N` (octet 1 = N, reste à zéro), pause de
+6. juste avant : réidentification (doit être le firmware affiché), 100 ms de silence ; Ctrl-C,
+   Ctrl-\, SIGTERM et fermeture du terminal (SIGHUP) ignorés, affichage de la progression qui ne
+   peut pas faire échouer l'envoi, veille empêchée (`caffeinate`) ; `99 N` (octet 1 = N, reste à zéro), pause de
    200 ms, N × 16 paquets de 64 octets. Échec en cours d'envoi depuis Datel : message dédié, aucun
    nouvel essai automatique ;
 7. réouverture (exclusive, jusqu'à 15 s, débranchement attendu 3 s), `TEST` → « App » (3 essais),
@@ -471,7 +477,9 @@ avant) :
 2. `emu/check.sh <fw.bin>` tout vert (image scellée dans `firmware/powersaves-fw/target/bootstrap.bin`),
    puis `psfw check` dessus : sceau OK, noter le SHA-256 ;
 3. Mac sur secteur, PowerSaves branchée en direct, cartouche retirée, rien d'autre qui l'utilise ;
-4. **go de Kévin**, puis `psfw flash bootstrap.bin --sha <sha> --retour-datel <fw.bin>` ;
+4. **go de Kévin**, puis `psfw flash bootstrap.bin --sha <sha> --retour-datel <fw.bin>`, lancé
+   par Kévin dans un vrai terminal (pas par un outil avec délai maximal ni dans un tube) ; les
+   sauvegardes vont dans `backups/powersaves/` à la racine du dépôt, quel que soit le dossier courant ;
 5. `psfw info` : protection, parité RAM, identifiant du chargeur ;
 6. `psfw dump-system`, puis désassemblage du chargeur ST (version, comportement en niveau 1,
    §7.4) avant tout autre envoi.

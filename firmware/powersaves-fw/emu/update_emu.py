@@ -21,10 +21,12 @@ class Stop(Exception):
 
 
 def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0xA1, obr=OBR_DEFAULT,
-        csr_flags=0, uninit=None, stop_at_clock=False):
+        csr_flags=0, uninit=None, stop_at_clock=False, ram_track=False):
     """csr_flags : drapeaux de reset (RCC_CSR >> 24). uninit : (adresse de STATE, [mot0, mot1])
     préchargés en RAM non initialisée ; toute lecture de STATE avant écriture est notée.
-    stop_at_clock : arrêt à la première écriture de RCC_CR (fin de boot::start)."""
+    stop_at_clock : arrêt à la première écriture de RCC_CR (fin de boot::start).
+    ram_track : RAM remplie de A5 (contenu de mise sous tension), toute lecture d'un octet jamais
+    écrit est notée dans ram_unwritten (avec la parité RAM active, ce serait une NMI)."""
     """packets : liste de (bytes, count) livrés dans l'ordre sur EP1 OUT."""
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     img = (initial_flash if initial_flash is not None else fw).ljust(FSIZE, b'\xff')
@@ -46,7 +48,8 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
     st = dict(locked=True, keyseq=0, cr=0x80, ar=0, ep_ctr=False, stat_rx=2, dtog=0,
               pkt=0, obl=False, detached=False, errors=[], fix=None, prog=[], erased_all=0,
               erased_pages=[], dppu=True, sysreset=False,
-              state_reads=0, state_written=False, clock=False, strt_pcs=[], returned=False)
+              state_reads=0, state_written=False, clock=False, strt_pcs=[], returned=False,
+              ram_unwritten=[], ram_written=0)
     flash = bytearray(img)
 
     def load_packet():
@@ -186,6 +189,8 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
         # Retour de __pre_init : instruction qui suit le bl en tête de Reset.
         if addr == reset_vec + 4:
             st['returned'] = True
+            if '_written' in st and 'ram_at_return' not in st:
+                st['ram_at_return'] = sum(st['_written'])
         if st['fix'] is not None:
             off, b = st['fix']
             uc.mem_write(FLASH + off, b)
@@ -209,6 +214,23 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
             st['state_written'] = True
         uc.hook_add(UC_HOOK_MEM_READ, on_state_read, begin=sa, end=sa + 7)
         uc.hook_add(UC_HOOK_MEM_WRITE, on_state_write, begin=sa, end=sa + 7)
+    if ram_track:
+        uc.mem_write(0x20000000, b'\xa5' * 0x1800)
+        if uninit is not None:
+            uc.mem_write(uninit[0], struct.pack('<2I', *uninit[1]))
+        written = bytearray(0x1800)
+
+        def on_ram_read(uc, acc, addr, size, val, ud):
+            o = addr - 0x20000000
+            if not all(written[o:o + size]) and len(st['ram_unwritten']) < 50:
+                st['ram_unwritten'].append((hex(uc.reg_read(UC_ARM_REG_PC)), hex(addr), size))
+
+        def on_ram_write(uc, acc, addr, size, val, ud):
+            o = addr - 0x20000000
+            written[o:o + size] = b'\x01' * size
+        uc.hook_add(UC_HOOK_MEM_READ, on_ram_read, begin=0x20000000, end=0x200017FF)
+        uc.hook_add(UC_HOOK_MEM_WRITE, on_ram_write, begin=0x20000000, end=0x200017FF)
+        st['_written'] = written
     uc.hook_add(UC_HOOK_CODE, on_code)
     sp, rv = struct.unpack_from('<II', fw, 0)
     uc.reg_write(UC_ARM_REG_SP, sp)
@@ -217,6 +239,8 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
     except UcError as e:
         st['errors'].append(f"faute émulée : {e} pc={uc.reg_read(UC_ARM_REG_PC):#x}")
     st['flash'] = bytes(flash)
+    if ram_track:
+        st['ram_written'] = sum(st.pop('_written'))
     st['pc'] = uc.reg_read(UC_ARM_REG_PC)
     return st
 
@@ -306,6 +330,19 @@ if __name__ == '__main__':
     s = boot(IWDG, [MAGIC, 2], obr=0b010)
     allok &= check("démarrage : parité RAM active, RAM non initialisée jamais lue, rien d'effacé",
                    not s['errors'] and kept(s) and s['state_reads'] == 0, detail=(s['errors'][:3], s['state_reads']))
+    # Parité RAM active (bit 14 à 0) : toute lecture d'un octet jamais écrit depuis la mise sous
+    # tension lèverait une NMI. __pre_init met la RAM à zéro ; démarrage suivi bien au-delà de
+    # l'horloge (USB, boucle principale).
+    for f, n in ((POR, "POR"), (IWDG, "IWDG")):
+        s = run(payload, [], max_insn=6_000_000, csr_flags=f, uninit=(sa, [MAGIC, 2]), obr=0b010, ram_track=True)
+        allok &= check(f"démarrage : parité RAM active ({n}), RAM entière mise à zéro, aucune lecture de RAM jamais écrite, rien d'effacé",
+                       not s['errors'] and not s['ram_unwritten'] and s.get('ram_at_return') == 0x1800 and s['state_reads'] == 0
+                       and not s['erased_pages'] and not s['erased_all'] and s['flash'][:len(payload)] == payload,
+                       detail=(s['errors'][:3], s['ram_unwritten'][:5], s.get('ram_at_return'), s['state_reads']))
+    # Parité inactive : la RAM n'est pas effacée (boot::STATE survit), écrite seulement en partie.
+    s = run(payload, [], max_insn=6_000_000, csr_flags=IWDG, uninit=(sa, [MAGIC, 1]), ram_track=True)
+    allok &= check("démarrage : parité RAM inactive, RAM non remise à zéro (compteur conservé)",
+                   not s['errors'] and s['ram_written'] < 0x1800, detail=(s['errors'][:3], s['ram_written']))
     s = boot(IWDG, [MAGIC, 2], obr=OBR_DEFAULT | 0b110)
     allok &= check("démarrage : 3e échec en niveau 2, rien d'effacé, reset système",
                    not s['errors'] and s['sysreset'] and not s['erased_pages'])
@@ -339,6 +376,10 @@ if __name__ == '__main__':
     s = early(part, obr=OBR_DEFAULT | 0b110)
     allok &= check("démarrage : image coupée en niveau 2, retour de __pre_init, rien d'effacé",
                    s['returned'] and not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])
+    s = early(part, obr=0b010, ram_track=True)
+    allok &= check("démarrage : image coupée, parité RAM active, page 0 effacée depuis la RAM, aucune lecture de RAM jamais écrite",
+                   not s['errors'] and erased(s) and ram_erase(s) and not s['ram_unwritten'],
+                   detail=(s['errors'][:3], s['ram_unwritten'][:5]))
     s = early(part, bl_id=0xA0)
     allok &= check("démarrage : image coupée, chargeur inconnu, retour de __pre_init, rien d'effacé",
                    s['returned'] and not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])

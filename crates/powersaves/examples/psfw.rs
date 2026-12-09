@@ -77,7 +77,8 @@ fn info() -> R<()> {
 
 fn out_path(name: &str) -> R<PathBuf> {
     let t = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let dir = PathBuf::from("backups/powersaves");
+    // Toujours `backups/powersaves` à la racine du dépôt, quel que soit le dossier courant.
+    let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../backups/powersaves"));
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(format!("{name}-{t}.bin")))
 }
@@ -139,12 +140,18 @@ fn ask(prompt: &str) -> R<String> {
 unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
 }
+const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
 const SIGTERM: i32 = 15;
+const SIGTSTP: i32 = 18;
+const SIGTTOU: i32 = 22;
 const SIG_IGN: usize = 1;
 const SIG_DFL: usize = 0;
 
-/// Pendant l'envoi : Ctrl-C et SIGTERM ignorés, veille du Mac empêchée (`caffeinate`). Le
+/// Pendant l'envoi : Ctrl-C, Ctrl-\, Ctrl-Z, SIGTERM et la fermeture du terminal (SIGHUP) ignorés, veille
+/// du Mac empêchée (`caffeinate`). L'affichage de la progression ne peut pas faire échouer l'envoi
+/// (erreurs d'écriture ignorées, terminal fermé compris). Le
 /// chargeur Datel attend les paquets sans délai maximal : une interruption le laisserait avec
 /// une flash à moitié écrite.
 struct Shield(Option<std::process::Child>);
@@ -152,8 +159,9 @@ struct Shield(Option<std::process::Child>);
 impl Shield {
     fn up() -> Self {
         unsafe {
-            signal(SIGINT, SIG_IGN);
-            signal(SIGTERM, SIG_IGN);
+            for s in [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTOU] {
+                signal(s, SIG_IGN);
+            }
         }
         let pid = std::process::id().to_string();
         let child = std::process::Command::new("caffeinate").args(["-i", "-s", "-w", &pid]).spawn().ok();
@@ -171,8 +179,9 @@ impl Drop for Shield {
             let _ = c.wait();
         }
         unsafe {
-            signal(SIGINT, SIG_DFL);
-            signal(SIGTERM, SIG_DFL);
+            for s in [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTOU] {
+                signal(s, SIG_DFL);
+            }
         }
     }
 }
@@ -231,18 +240,21 @@ fn flash(path: &str, sha: &str, datel_back: Option<&str>) -> R<()> {
     let total = img.bytes().len() / 64;
     let shield = Shield::up();
     let sent = firmware::flash(&mut ps, &img, confirm, &fw, |i, n| {
-        print!("\r  envoi {i}/{n} paquets");
-        let _ = std::io::stdout().flush();
+        // Jamais print! ici : il panique si le terminal a été fermé, en plein envoi.
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\r  envoi {i}/{n} paquets");
         if i == total {
-            println!();
+            let _ = writeln!(out);
         }
+        let _ = out.flush();
     });
     if let Err(e) = sent {
-        println!();
+        let _ = writeln!(std::io::stdout());
         if fw == Firmware::Datel {
-            eprintln!("L'ENVOI A ÉCHOUÉ EN COURS ROUTE DEPUIS LE FIRMWARE DATEL : {e}");
-            eprintln!("Ne débranche pas la PowerSaves et ne relance rien. Note ce message, et on regarde");
-            eprintln!("ensemble (la flash peut être à moitié écrite ; récupération : doc firmware §7.4).");
+            let mut err = std::io::stderr();
+            let _ = writeln!(err, "L'ENVOI A ÉCHOUÉ EN COURS ROUTE DEPUIS LE FIRMWARE DATEL : {e}");
+            let _ = writeln!(err, "Ne débranche pas la PowerSaves et ne relance rien. Note ce message, et on regarde");
+            let _ = writeln!(err, "ensemble (la flash peut être à moitié écrite ; récupération : doc firmware §7.4).");
             drop(shield);
             std::process::exit(3);
         }
