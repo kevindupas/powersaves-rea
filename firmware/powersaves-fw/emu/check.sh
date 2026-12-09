@@ -13,6 +13,9 @@ OUT=$(mktemp -d)
 BIN=$(dirname "$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)")
 
 echo "== Tests sur le Mac (ps-proto, descripteurs USB)"
+# Avec l'image Datel : hosttest compare aussi ses constantes aux octets de l'image.
+export PS_DATEL_FW=${1:-}
+[ -n "$PS_DATEL_FW" ] || unset PS_DATEL_FW
 for d in ../../crates/ps-proto ../hosttest; do
     log=$(cd "$d" && cargo test -q 2>&1) || { echo "$log"; echo "ÉCHEC tests $d"; exit 1; }
     echo "OK    $d : $(echo "$log" | grep -oE '[0-9]+ passed' | awk '{n+=$1} END {print n}') tests"
@@ -64,6 +67,10 @@ fi
 echo "OK    aucune adresse flash en littéral"
 
 echo "== Émulation"
+# Adresse de boot::STATE (RAM non initialisée) pour l'émulation du démarrage.
+PS_STATE_ADDR=$("$BIN/llvm-nm" target/thumbv6m-none-eabi/release/powersaves-fw | awk '/boot5STATE$/ {print $1}')
+[ -n "$PS_STATE_ADDR" ] || { echo "ÉCHEC symbole boot::STATE introuvable"; exit 1; }
+export PS_STATE_ADDR
 "$PY" -I emu/update_emu.py "$OUT/emu-update.bin" "$OUT/emu-net.bin" "$OUT/bootstrap.bin" ${1:+"$1"} | tee "$OUT/emu.log"
 grep -q "^TOUT VERT" "$OUT/emu.log"
 echo "Image prête : $OUT/bootstrap.bin"

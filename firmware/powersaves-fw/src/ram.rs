@@ -87,12 +87,13 @@ impl Flash for RamFlash {
     }
 }
 
-/// Attente active d'environ 50 ms à 48 MHz (4 cycles par tour au moins).
+/// Attente active d'environ 50 ms à 48 MHz (300 ms à 8 MHz), chien de garde nourri : un reset
+/// IWDG avant `OBL_LAUNCH` ne rechargerait pas l'empty check.
 #[inline(always)]
 fn pause() {
     let mut i = 0u32;
     while i < 600_000 {
-        unsafe { core::arch::asm!("nop") };
+        reg::wr(iwdg::KR, iwdg::KEY_RELOAD);
         i += 1;
     }
 }

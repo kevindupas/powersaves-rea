@@ -37,7 +37,8 @@ pub fn start() {
     RESET_FLAGS.store(flags, Ordering::Relaxed);
     let parity = logic::ram_parity_on(reg::rd(flash::OBR));
     let n = logic::start_count(flags, parity, || {
-        logic::stored(unsafe { (*core::ptr::addr_of!(STATE)).assume_init() })
+        // Lecture volatile : le compilateur ne peut pas l'avancer avant les tests (parité RAM).
+        logic::stored(unsafe { core::ptr::read_volatile(core::ptr::addr_of!(STATE) as *const [u32; 2]) })
     });
     store(n);
     if logic::start_failed(flags) && record() == Next::Net {

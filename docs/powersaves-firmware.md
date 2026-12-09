@@ -319,9 +319,10 @@ main pour reproduire au bit près le descripteur Datel.
 - Jamais d'écriture des option bytes.
 
 **Boucle principale.** Les attentes (D0 jusqu'à ~0,5 s, WIP jusqu'à ~4 s, sans cartouche ou
-puce bloquée) ne doivent pas affamer l'USB : `usb-device` est servi dans l'interruption USB
-(réponses aux requêtes de contrôle pendant une attente), le moteur de commandes tourne dans la
-boucle principale avec une file d'un rapport OUT.
+puce bloquée) ne doivent pas affamer l'USB : dans le firmware n° 2, `usb-device` sera servi dans
+l'interruption USB (réponses aux requêtes de contrôle pendant une attente), le moteur de commandes
+tournant dans la boucle principale avec une file d'un rapport OUT. Le bootstrap, sans commande
+cartouche donc sans attente longue, sert `usb-device` par scrutation dans la boucle principale.
 
 ### 7.4 Premier firmware : « bootstrap » minimal
 
@@ -333,8 +334,10 @@ Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être min
   d'horloge dans ce firmware (comme chez Datel), sa lecture ne dirait rien ;
 - **filet logiciel** (décisions dans `ps_proto::boot`, testées sur le Mac) :
   - échec = reset du chien de garde, faute (HardFault, NMI, panique) tant que l'USB n'est pas
-    configuré, horloge HSI48 absente, ou « reset de bus USB reçu mais pas configuré 10 s après ce
-    premier reset » (sans hôte, on attend indéfiniment) ;
+    configuré, horloge HSI48 absente, ou « au moins 2 resets de bus USB et pas de configuration
+    10 s après le premier ». Sans hôte, ou avec un seul reset (hôte qui refuse l'appareil par
+    politique : USBGuard, VM, KVM ; ou qui le met en veille), on attend indéfiniment : un firmware
+    sain ne doit jamais être effacé parce que l'hôte ne veut pas de lui ;
   - le compteur (RAM non initialisée, marque `PSFW`) repart de zéro après une coupure (POR) ou un
     rechargement des option bytes (sortie d'une mise à jour ou du filet) ;
   - au 3e échec d'affilée : effacer la page 0 puis `OBL_LAUNCH`, réessayé tant que le reset ne
@@ -344,8 +347,8 @@ Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être min
     protection en lecture niveau 2 (`RDPRT` = 11, chargeur désactivé) ou identifiant à 0x1FFFF6A6
     différent de 0xA1 (0x1FFFF6A6 est l'identifiant du chargeur, pas sa version : égalité stricte) ;
   - parité RAM active (option byte `RAM_PARITY_CHECK` à 0) : la RAM non initialisée n'est jamais
-    lue (une erreur de parité lève une NMI), le compteur ne dépasse pas 1 et le filet automatique
-    est hors service. À vérifier par `0xE0` avant le premier envoi.
+    lue (une erreur de parité lève une NMI), le compteur ne dépasse pas 2 et le filet automatique
+    est hors service. À lire par `0xE0` dès que le bootstrap tourne.
 - **issue manuelle** : envoyer `99 01` puis rien. Le firmware efface tout, attend 5 s, abandonne
   (mot 0 vide) et recharge les option bytes : le chargeur ST DFU démarre. Ça ne demande qu'un
   firmware qui répond encore à l'USB.
@@ -353,8 +356,27 @@ Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être min
   de contrôle USB dédiée qui efface la page 0 (une requête de ce genre envoyée par erreur, par un
   pilote ou un outil d'inventaire, détruirait le firmware ; `99 01` suffit).
 
+**Ce que le filet ne garantit pas (revue n° 2).** En cas de vraie panne, le chargeur ST est la
+seule récupération possible, filet ou pas (une boucle de redémarrages n'est pas mieux) ; le filet
+ne fait qu'y arriver sans BOOT0. Deux inconnues sur ce chargeur, à lever **juste après
+l'installation du bootstrap**, avant tout autre envoi :
+- **version** : 0xA1 est l'identifiant des chargeurs F04x V10.0 *et* V10.1 ; l'USB sur PA11/PA12
+  en TSSOP20 n'est garanti qu'en V10.1 (7.1). Vider la mémoire système (0x1FFFC400–0x1FFFF7FF,
+  lisible quel que soit le niveau de protection) par `0xE0` et en tirer la version ;
+- **protection niveau 1** : en mode chargeur, la flash principale est inaccessible (une lecture
+  lève une bus error, RM0091 §3.3.1). Désassembler le démarrage du chargeur vidé pour vérifier qu'il
+  ne lit pas la flash avant d'avoir testé la protection. En niveau 1, le DFU refuse aussi l'écriture :
+  récupération = `dfu-util -a 0 -s 0x08000000:unprotect:force` (efface toute la flash et repasse en
+  niveau 0, AN2606 §16 / AN3156), puis `dfu-util -a 0 -s 0x08000000:leave -D image.bin`. Hôte
+  conseillé : derrière un hub USB 2.0 (défaut connu de la V10.1 avec les contrôleurs rapides).
+
+Si l'une de ces deux vérifications échoue, on ne renvoie rien par `0x99` (chaque mise à jour
+ratée mènerait au même chargeur) et on en reparle.
+
 Les fonctions cartouche (SPI avec pause après `00`, bus ROM) arrivent dans le firmware n° 2, envoyé
-par notre `0x99`, donc protégé par l'empty check.
+par notre `0x99`. L'empty check le protège d'un transfert coupé ; une image transférée en entier
+mais au code cassé (vecteurs valides) n'est rattrapée que par le filet : le firmware n° 2 garde
+donc `ps_proto::boot` (surveillance du démarrage et filet) tel quel.
 
 ### 7.5 Tests : chaque point vérifié par deux méthodes indépendantes
 
@@ -363,9 +385,9 @@ par notre `0x99`, donc protégé par l'empty check.
 | Protocole | `cargo test` sur `ps-proto` | cas tirés du comportement Datel désassemblé |
 | Mise à jour | tests du planificateur | émulation (Unicorn) de la vraie routine : coupure simulée à chaque paquet, premier mot `FFFFFFFF` jusqu'à la fin |
 | Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR`, aucun `bl`/`blx` du chemin de mise à jour (en RAM) vers la flash | relecture du désassemblage de l'image finale |
-| USB | `firmware/hosttest` : les vrais `hid.rs` et `usbdev.rs` derrière un faux bus, réponses aux requêtes de contrôle comparées octet par octet à celles relevées dans l'image Datel (périphérique, configuration, HID, rapport, chaînes, GET_STATUS, requêtes HID) | émulation de l'init jusqu'à l'USB (`emu/trace_init.py`, trace des registres relue face à celle de Datel) |
-| Filet | tests de `ps_proto::boot` (compteur, fenêtre, filet autorisé) | émulation : page 0 seule effacée ; rien d'effacé en niveau 2 ou avec un chargeur inconnu |
-| Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés ; pour le firmware : aucun bloquant, 10 points corrigés, voir l'historique git) |
+| USB | `firmware/hosttest` : les vrais `hid.rs` et `usbdev.rs` derrière un faux bus, réponses aux requêtes de contrôle comparées octet par octet à celles relevées dans l'image Datel (périphérique, configuration, HID, rapport, chaînes, GET_STATUS, requêtes HID, resets de bus et SET_CONFIGURATION ; constantes relues dans `fw.bin` quand il est donné) | émulation de l'init jusqu'à l'USB (`emu/trace_init.py`, trace des registres relue face à celle de Datel) |
+| Filet | tests de `ps_proto::boot` (compteur, fenêtre, 2 resets minimum, filet autorisé) | émulation du vrai démarrage de `bootstrap.bin` (drapeaux de reset, RAM non initialisée préchargée, parité RAM) et du filet : page 0 seule effacée au 3e échec ; rien d'effacé en niveau 2, avec un chargeur inconnu, après POR/OBL |
+| Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés ; pour le firmware : aucun bloquant, 10 points corrigés, puis une 2e revue : 4 importants et 8 mineurs traités, voir l'historique git) |
 
 Répétition générale possible : renvoyer l'image Datel elle-même par `0x99` (touche la flash : go
 explicite obligatoire).

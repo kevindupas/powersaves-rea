@@ -50,11 +50,7 @@ pub mod rcc {
     pub const APB1_USB: u32 = 1 << 23;
     pub const APB1_CRS: u32 = 1 << 27;
     pub const CSR_RMVF: u32 = 1 << 24;
-    /// Drapeaux de reset (bits 31:24) décalés de 24 : bit 1 OBL, 2 broche, 3 POR, 4 logiciel,
-    /// 5 IWDG, 6 WWDG, 7 basse consommation.
-    pub const RST_OBL: u32 = 1 << 1;
-    pub const RST_POR: u32 = 1 << 3;
-    pub const RST_IWDG: u32 = 1 << 5;
+    // Drapeaux de reset : voir `ps_proto::boot::rst`.
 }
 
 /// Flash (RM0091 §3.5).

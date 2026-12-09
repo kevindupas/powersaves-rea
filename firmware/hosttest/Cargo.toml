@@ -8,4 +8,4 @@ description = "Tests sur le Mac du code USB du firmware PowerSaves (descripteurs
 # Hors de firmware/powersaves-fw : sa config Cargo impose la cible ARM.
 [dependencies]
 ps-proto = { path = "../../crates/ps-proto" }
-usb-device = "0.3.2"
+usb-device = "=0.3.3"  # même version que le firmware

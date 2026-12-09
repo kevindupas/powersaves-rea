@@ -6,7 +6,7 @@ use powersaves_fw_hosttest::{hid::Hid, usbdev};
 use std::sync::{Mutex, MutexGuard};
 use usb_device::bus::{PollResult, UsbBus, UsbBusAllocator};
 use usb_device::class_prelude::*;
-use usb_device::device::UsbDevice;
+use usb_device::device::{UsbDevice, UsbDeviceState};
 use usb_device::{Result, UsbDirection, UsbError};
 
 #[derive(Default)]
@@ -14,6 +14,8 @@ struct State {
     setup: Option<[u8; 8]>,
     ep0_in: Vec<u8>,
     stalled: bool,
+    /// Prochain `poll` : reset de bus.
+    reset: bool,
 }
 
 /// Faux bus : un paquet SETUP à la fois sur EP0, réponses capturées.
@@ -66,7 +68,9 @@ impl UsbBus for FakeBus {
     fn suspend(&self) {}
     fn resume(&self) {}
     fn poll(&self) -> PollResult {
-        if self.s().setup.is_some() {
+        if std::mem::take(&mut self.s().reset) {
+            PollResult::Reset
+        } else if self.s().setup.is_some() {
             PollResult::Data { ep_out: 0, ep_in_complete: 0, ep_setup: 1 }
         } else {
             PollResult::None
@@ -201,4 +205,46 @@ fn requetes_de_classe_hid() {
     assert_eq!(req(&mut r, 0x21, 0x09, 0x0200, 0, 0), None, "SET_REPORT");
     // Autre interface : pas pour nous.
     assert_eq!(req(&mut r, 0xA1, 0x02, 0, 1, 1), None, "GET_IDLE interface 1");
+}
+
+fn bus_reset(r: &mut Rig) {
+    r.state.lock().unwrap().reset = true;
+    r.dev.poll(&mut [&mut r.hid]);
+}
+
+#[test]
+fn resets_de_bus_comptes_et_configuration() {
+    let mut r = rig();
+    assert_eq!(r.hid.bus_resets, 0);
+    assert_eq!(r.dev.state(), UsbDeviceState::Default);
+    bus_reset(&mut r);
+    assert_eq!(r.hid.bus_resets, 1);
+    bus_reset(&mut r);
+    assert_eq!(r.hid.bus_resets, 2);
+    assert_eq!(get_descriptor(&mut r, 0x80, 1, 0).unwrap(), DATEL_DEVICE);
+    // SET_CONFIGURATION(1) : la surveillance du démarrage voit Configured.
+    assert_eq!(req(&mut r, 0x00, 0x09, 1, 0, 0), Some(vec![]));
+    assert_eq!(r.dev.state(), UsbDeviceState::Configured);
+    assert_eq!(req(&mut r, 0x80, 0x08, 0, 0, 1).unwrap(), [1], "GET_CONFIGURATION");
+    // Un reset ramène à l'état par défaut et compte encore.
+    bus_reset(&mut r);
+    assert_eq!(r.dev.state(), UsbDeviceState::Default);
+    assert_eq!(r.hid.bus_resets, 3);
+}
+
+/// Les constantes DATEL_* sont bien celles de l'image Datel (si `PS_DATEL_FW` donne son chemin ;
+/// image hors dépôt).
+#[test]
+fn constantes_identiques_a_l_image_datel() {
+    let Ok(path) = std::env::var("PS_DATEL_FW") else {
+        eprintln!("PS_DATEL_FW absent : comparaison à l'image Datel sautée");
+        return;
+    };
+    let fw = std::fs::read(path).expect("image Datel");
+    assert_eq!(fw[0x25D8..0x25D8 + 18], DATEL_DEVICE);
+    assert_eq!(fw[0x2638..0x2638 + 41], DATEL_CONFIG);
+    assert_eq!(fw[0x2664..0x2664 + 25], DATEL_REPORT);
+    assert_eq!(fw[0x25D4..0x25D8], [4, 3, 0x09, 0x04]);
+    assert_eq!(&fw[0x25EC..0x25EC + 14], b"3DS Powersaves");
+    assert_eq!(&fw[0x25FC..0x25FC + 5], b"Datel");
 }

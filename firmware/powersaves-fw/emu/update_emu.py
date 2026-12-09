@@ -20,7 +20,11 @@ class Stop(Exception):
     pass
 
 
-def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0xA1, obr=OBR_DEFAULT):
+def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0xA1, obr=OBR_DEFAULT,
+        csr_flags=0, uninit=None, stop_at_clock=False):
+    """csr_flags : drapeaux de reset (RCC_CSR >> 24). uninit : (adresse de STATE, [mot0, mot1])
+    préchargés en RAM non initialisée ; toute lecture de STATE avant écriture est notée.
+    stop_at_clock : arrêt à la première écriture de RCC_CR (fin de boot::start)."""
     """packets : liste de (bytes, count) livrés dans l'ordre sur EP1 OUT."""
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     img = (initial_flash if initial_flash is not None else fw).ljust(FSIZE, b'\xff')
@@ -41,7 +45,8 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
 
     st = dict(locked=True, keyseq=0, cr=0x80, ar=0, ep_ctr=False, stat_rx=2, dtog=0,
               pkt=0, obl=False, detached=False, errors=[], fix=None, prog=[], erased_all=0,
-              erased_pages=[], dppu=True, sysreset=False)
+              erased_pages=[], dppu=True, sysreset=False,
+              state_reads=0, state_written=False, clock=False)
     flash = bytearray(img)
 
     def load_packet():
@@ -72,6 +77,8 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
             v = st['cr']
         elif addr == FREG + 0x1C:   # OBR
             v = obr
+        elif addr == 0x40021024:    # RCC_CSR : drapeaux de reset
+            v = csr_flags << 24
         elif addr == SYST_CSR:
             v = 0x10007   # COUNTFLAG toujours : 1 ms par lecture
         elif addr == 0x40021034:  # RCC_CR2 : HSI48 prêt
@@ -85,6 +92,10 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
 
     def on_write(uc, acc, addr, size, val, ud):
         pc = uc.reg_read(UC_ARM_REG_PC)
+        if addr == 0x40021000 and stop_at_clock:
+            st['clock'] = True
+            uc.emu_stop()
+            return
         if pc < 0x20000000 and addr in (FREG + 0x04, FREG + 0x10) and st['erased_all']:
             st['errors'].append(f"accès flash depuis la flash après effacement, pc={pc:#x}")
         if addr == FREG + 0x04:  # KEYR
@@ -181,6 +192,18 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
     uc.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=0x40000000, end=0x4002FFFF)
     uc.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=FLASH, end=FLASH + FSIZE - 1)
     uc.hook_add(UC_HOOK_MEM_WRITE, on_scb_write, begin=AIRCR, end=AIRCR)
+    if uninit is not None:
+        sa, words = uninit
+        uc.mem_write(sa, struct.pack('<2I', *words))
+
+        def on_state_read(uc, acc, addr, size, val, ud):
+            if not st['state_written']:
+                st['state_reads'] += 1
+
+        def on_state_write(uc, acc, addr, size, val, ud):
+            st['state_written'] = True
+        uc.hook_add(UC_HOOK_MEM_READ, on_state_read, begin=sa, end=sa + 7)
+        uc.hook_add(UC_HOOK_MEM_WRITE, on_state_write, begin=sa, end=sa + 7)
     uc.hook_add(UC_HOOK_CODE, on_code)
     sp, rv = struct.unpack_from('<II', fw, 0)
     uc.reg_write(UC_ARM_REG_SP, sp)
@@ -205,11 +228,11 @@ def check(name, cond, detail=None):
 
 
 if __name__ == '__main__':
-    upd = open(sys.argv[1], 'rb').read()      # variante emu-update (N = 12)
+    upd = open(sys.argv[1], 'rb').read()      # variante emu-update (N = 16)
     net = open(sys.argv[2], 'rb').read()      # variante emu-net
     payload = open(sys.argv[3], 'rb').read()  # image à envoyer (bootstrap réel)
     datel = open(sys.argv[4], 'rb').read() if len(sys.argv) > 4 else None
-    KB = 12
+    KB = 16
     good = payload.ljust(KB * PAGE, b'\xff')
     assert len(good) == KB * PAGE
     allok = True
@@ -238,7 +261,7 @@ if __name__ == '__main__':
 
     if datel:
         d = datel.ljust(11 * PAGE, b'\xff')
-        # La variante emu-update attend 12 Ko : on complète l'image Datel à 12 Ko (FF).
+        # La variante emu-update attend 16 Ko : on complète l'image Datel à 16 Ko (FF).
         d12 = d.ljust(KB * PAGE, b'\xff')
         s = run(upd, packets_of(d12))
         allok &= check("image Datel renvoyée par notre 99 : flash = image Datel", not s['errors'] and s['obl'] and s['flash'] == d12.ljust(FSIZE, b'\xff'))
@@ -254,6 +277,29 @@ if __name__ == '__main__':
     for bl in (0x00, 0xA0, 0xA2, 0xFF):
         s = run(net, [], bl_id=bl)
         allok &= check(f"filet, chargeur {bl:#04x} : rien d'effacé, reset système", untouched(s), detail=(s['errors'][:3], s['erased_pages']))
-    s = run(net, [], obr=0b010)  # parité RAM active : n'empêche pas le filet lui-même
-    allok &= check("filet, parité RAM active : page 0 effacée, OBL_LAUNCH", not s['errors'] and s['obl'] and s['erased_pages'] == [0])
+    # Vrai chemin de démarrage (bootstrap.bin) : drapeaux de reset -> compteur -> filet.
+    import os
+    sa = int(os.environ['PS_STATE_ADDR'], 16)
+    MAGIC = 0x50534657
+    IWDG, POR, OBL = 1 << 5, 1 << 3, 1 << 1
+    erased = lambda s: s['obl'] and s['erased_pages'] == [0] and s['flash'][:PAGE] == b'\xff' * PAGE
+    kept = lambda s: s['clock'] and not s['erased_pages'] and not s['erased_all'] and s['flash'][:len(payload)] == payload
+    def boot(flags, words, obr=OBR_DEFAULT):
+        return run(payload, [], max_insn=2_000_000, csr_flags=flags, uninit=(sa, words), obr=obr, stop_at_clock=True)
+    s = boot(IWDG, [MAGIC, 2])
+    allok &= check("démarrage : IWDG, compteur 2 -> 3e échec, page 0 effacée", not s['errors'] and erased(s), detail=s['errors'][:3])
+    s = boot(IWDG, [MAGIC, 1])
+    allok &= check("démarrage : IWDG, compteur 1 -> 2, rien d'effacé", not s['errors'] and kept(s), detail=s['errors'][:3])
+    s = boot(IWDG, [0, 2])
+    allok &= check("démarrage : marque absente -> 1, rien d'effacé", not s['errors'] and kept(s), detail=s['errors'][:3])
+    for f, n in ((POR | IWDG, "POR"), (OBL | IWDG, "OBL")):
+        s = boot(f, [MAGIC, 2])
+        allok &= check(f"démarrage : {n} + IWDG, compteur remis à zéro, RAM non lue, rien d'effacé",
+                       not s['errors'] and kept(s) and s['state_reads'] == 0, detail=(s['errors'][:3], s['state_reads']))
+    s = boot(IWDG, [MAGIC, 2], obr=0b010)
+    allok &= check("démarrage : parité RAM active, RAM non initialisée jamais lue, rien d'effacé",
+                   not s['errors'] and kept(s) and s['state_reads'] == 0, detail=(s['errors'][:3], s['state_reads']))
+    s = boot(IWDG, [MAGIC, 2], obr=OBR_DEFAULT | 0b110)
+    allok &= check("démarrage : 3e échec en niveau 2, rien d'effacé, reset système",
+                   not s['errors'] and s['sysreset'] and not s['erased_pages'])
     print("TOUT VERT" if allok else "DES ÉCHECS")
