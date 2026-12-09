@@ -382,6 +382,58 @@ pub fn flash<T: Transport>(
     Ok(())
 }
 
+/// Pause entre deux paquets d'une reprise : le chargeur Datel programme chaque paquet (64 octets,
+/// ~2 ms) avant de réarmer l'endpoint.
+const RESUME_PACE: Duration = Duration::from_millis(5);
+/// Essais par paquet en reprise, et pause entre deux essais.
+const RESUME_TRIES: usize = 5;
+const RESUME_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Reprise d'un envoi interrompu **depuis le chargeur Datel** (doc firmware §7.6) : le chargeur
+/// attend les paquets sans délai maximal et écrit chacun à la suite du précédent. N'envoie que les
+/// paquets `from..=total` (numérotés à partir de 1, comme la progression de [`flash`]), rien
+/// d'autre : ni `TEST`, ni `99`, qui seraient pris pour des données et écrits en flash.
+///
+/// Un paquet refusé par l'USB est renvoyé (jusqu'à [`RESUME_TRIES`] fois). S'il était en fait
+/// arrivé, l'image serait décalée : la CRC du sceau ne correspondrait pas et `__pre_init`
+/// effacerait la page 0 au démarrage (chargeur ST), comme pour un envoi coupé. Renvoie le nombre
+/// de renvois.
+pub fn resume_datel<T: Transport>(
+    ps: &mut PowerSaves<T>,
+    image: &Image,
+    confirm: Confirm,
+    from: usize,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<usize> {
+    if confirm.sha256 != image.sha256 {
+        return Err(Error::WrongImage);
+    }
+    if !image.sealed {
+        return Err(Error::NotSealed);
+    }
+    let packets: Vec<&[u8]> = image.data.chunks(PACKET).collect();
+    // Le chemin critique (vecteurs, __pre_init, filet) tient dans les 9 premiers paquets.
+    if !(10..=packets.len()).contains(&from) {
+        return Err(Error::Image(format!("reprise au paquet {from} : doit être entre 10 et {}", packets.len())));
+    }
+    let mut retries = 0;
+    for (i, p) in packets.iter().enumerate().skip(from - 1) {
+        let r: &[u8; 64] = (*p).try_into().expect("image multiple de 64");
+        let mut tries = 1;
+        while let Err(e) = ps.fw_write(r) {
+            if tries >= RESUME_TRIES {
+                return Err(e);
+            }
+            tries += 1;
+            retries += 1;
+            std::thread::sleep(RESUME_RETRY_PAUSE);
+        }
+        progress(i + 1, packets.len());
+        std::thread::sleep(RESUME_PACE);
+    }
+    Ok(retries)
+}
+
 /// Après [`flash`] et [`reopen`] : `TEST` → « App » (3 essais : juste après l'énumération, le
 /// premier peut se perdre), le firmware doit être celui de l'image (Datel seulement pour l'image
 /// Datel v1.55), puis, pour notre firmware, relecture de la flash entière comparée à l'image.

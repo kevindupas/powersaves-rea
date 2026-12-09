@@ -225,6 +225,28 @@ impl Device {
 
 struct Handle(Rc<RefCell<Device>>);
 
+/// Comme `Handle`, mais refuse sans rien livrer : les écritures n° `.2` de ce handle (comptées
+/// à partir de 1), et toute écriture une fois que l'appareil a reçu `.3` paquets après le `99`.
+struct Flaky(Rc<RefCell<Device>>, usize, Vec<usize>, Option<usize>);
+
+fn after_99(d: &Device) -> Option<usize> {
+    d.log.iter().position(|r| r[0] == 0x99).map(|i| d.log.len() - i - 1)
+}
+
+impl Transport for Flaky {
+    fn write(&mut self, report: &[u8; OUT_REPORT]) -> crate::Result<()> {
+        self.1 += 1;
+        let stop = self.3.is_some() && after_99(&self.0.borrow()) == self.3;
+        if stop || self.2.contains(&self.1) {
+            return Err(crate::Error::Hid("IOHIDDeviceSetReport failed: not ready".into()));
+        }
+        self.0.borrow_mut().out(report[1..].try_into().unwrap())
+    }
+    fn read(&mut self, buf: &mut [u8; 64], t: Duration) -> crate::Result<usize> {
+        Handle(self.0.clone()).read(buf, t)
+    }
+}
+
 impl Transport for Handle {
     fn write(&mut self, report: &[u8; OUT_REPORT]) -> crate::Result<()> {
         assert_eq!(report[0], 0, "identifiant de rapport hidapi");
@@ -635,4 +657,76 @@ fn image_sans_sceau_refusee() {
         assert!(matches!(flash(&mut p, &img, confirm(&img), &shown, |_, _| {}), Err(Error::NotSealed)));
         assert!(no_99(&d));
     }
+}
+
+/// Le cas réel du premier envoi : depuis Datel, l'USB refuse le paquet 137 (rien de livré), psfw
+/// s'arrête. La reprise envoie 137..=208 seulement : flash = image, redémarrage.
+#[test]
+fn reprise_apres_paquet_refuse_depuis_datel() {
+    let img = Image::parse(&image_bytes(12_848)).unwrap();
+    assert_eq!(img.kb(), 13);
+    let d = Device::new(Kind::Datel);
+    // Refus du paquet 137 : 136 paquets reçus après le 99.
+    let mut p = PowerSaves::with_transport(Flaky(d.clone(), 0, vec![], Some(136)));
+    let shown = p.firmware().unwrap();
+    let mut last = 0;
+    let r = flash(&mut p, &img, confirm(&img), &shown, |i, _| last = i);
+    assert!(matches!(r, Err(Error::Usb(_))));
+    assert_eq!(last, 136);
+    assert!(!d.borrow().rebooted);
+    assert_eq!(after_99(&d.borrow()), Some(136));
+    let mut seen = vec![];
+    let retries = resume_datel(&mut ps(&d), &img, confirm(&img), 137, |i, n| {
+        assert_eq!(n, 208);
+        seen.push(i);
+    })
+    .unwrap();
+    assert_eq!(retries, 0);
+    assert_eq!(seen, (137..=208).collect::<Vec<_>>());
+    let dev = d.borrow();
+    assert!(dev.rebooted);
+    assert_eq!(&dev.flash[..img.bytes().len()], img.bytes());
+    // Après le 99 : exactement 208 paquets, aucun TEST ni autre commande glissé dedans.
+    let r99 = dev.log.iter().position(|r| r[0] == 0x99).unwrap();
+    assert_eq!(dev.log.len() - r99 - 1, 208);
+}
+
+/// Refus passagers pendant la reprise : renvoi du même paquet, image intacte.
+#[test]
+fn reprise_renvoie_un_paquet_refuse() {
+    let img = Image::parse(&image_bytes(12_848)).unwrap();
+    let d = Device::new(Kind::Datel);
+    let shown = ps(&d).firmware().unwrap();
+    let mut p = PowerSaves::with_transport(Flaky(d.clone(), 0, vec![], Some(50)));
+    assert!(flash(&mut p, &img, confirm(&img), &shown, |_, _| {}).is_err());
+    assert_eq!(after_99(&d.borrow()), Some(50));
+    let mut q = PowerSaves::with_transport(Flaky(d.clone(), 0, vec![3, 4, 20], None));
+    let retries = resume_datel(&mut q, &img, confirm(&img), 51, |_, _| {}).unwrap();
+    assert_eq!(retries, 3);
+    assert!(d.borrow().rebooted);
+    assert_eq!(&d.borrow().flash[..img.bytes().len()], img.bytes());
+}
+
+/// Trop de refus : arrêt avec l'erreur, rien d'autre envoyé.
+#[test]
+fn reprise_abandonne_apres_trop_de_refus() {
+    let img = Image::parse(&image_bytes(12_848)).unwrap();
+    let d = Device::new(Kind::Datel);
+    let mut q = PowerSaves::with_transport(Flaky(d.clone(), 0, (1..=5).collect(), None));
+    assert!(matches!(resume_datel(&mut q, &img, confirm(&img), 100, |_, _| {}), Err(Error::Usb(_))));
+    assert!(d.borrow().log.is_empty());
+}
+
+/// Bornes : jamais avant le paquet 10 (chemin critique), jamais au-delà de la fin, image scellée
+/// et confirmée seulement.
+#[test]
+fn reprise_bornes() {
+    let img = Image::parse(&image_bytes(12_848)).unwrap();
+    let d = Device::new(Kind::Datel);
+    for from in [0, 1, 9, 209] {
+        assert!(matches!(resume_datel(&mut ps(&d), &img, confirm(&img), from, |_, _| {}), Err(Error::Image(_))));
+    }
+    let other = Image::parse(&image_bytes(4096)).unwrap();
+    assert!(matches!(resume_datel(&mut ps(&d), &img, confirm(&other), 137, |_, _| {}), Err(Error::WrongImage)));
+    assert!(d.borrow().log.is_empty());
 }

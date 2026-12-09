@@ -483,3 +483,46 @@ avant) :
 5. `psfw info` : protection, parité RAM, identifiant du chargeur ;
 6. `psfw dump-system`, puis désassemblage du chargeur ST (version, comportement en niveau 1,
    §7.4) avant tout autre envoi.
+
+## 8. Essai réel du 9 décembre 2026 : PowerSaves perdue
+
+### 8.1 Ce que l'outil ignorait
+
+Tout le travail ci-dessus vise le firmware Datel **v1.55** (bcdDevice 0x0200), le seul distribué :
+il est identique, octet pour octet (SHA-256 `17b24cbf…`), dans les logiciels PowerSaves 3DS 1.40,
+1.41, 1.42, 1.45, 1.50, 1.51, 1.55 et PAR Saves 3DS 1.28 (tous encore sur
+`powersaves3ds.maximummemory.com/download/`). Aucun de ces logiciels n'envoie `0x99`.
+
+La PowerSaves de Kévin annonçait **bcdDevice 0x0220** (déjà relevé avant tout envoi) : firmware
+d'usine, jamais distribué, jamais analysé. `psfw info` ne distinguait que « Datel » / « open
+source », pas la version. **Leçon : identifier la version exacte (bcdDevice au minimum) et refuser
+tout envoi sur un firmware non analysé.**
+
+### 8.2 Envoi `99 0D` + image (bootstrap scellé, SHA-256 `5738f342…`)
+
+- Le firmware 0x0220 **ignore `99 0D`** : il lit les paquets de l'image comme des commandes.
+- Les paquets 136 et 137 de l'image commencent par `0x08` (reset Datel) : premier envoi arrêté
+  après 136 (`IOHIDDeviceSetReport … not ready`), reprise (`psfw reprendre`) arrêtée après 137
+  (`Device is disconnected`). La PowerSaves redémarrait chaque fois sur son firmware intact
+  (TEST → « App » suivi de zéros, pas de réponse à `0xE0`, bcdDevice 0x0220 inchangé).
+- `psfw reprendre <image> --sha <sha> --depuis <n>` : reprise d'un envoi Datel interrompu (paquets
+  `n..=fin` seulement, rien d'autre ; `n` ≥ 10). Testée sur faux appareil, inutile ici.
+
+### 8.3 Envoi de `99 44 46 55` (« \x99DFU », kitlith/powerslaves)
+
+Choix assumé par Kévin (appareil remplacé par la 3DS + FTP + Checkpoint), sans désassemblage
+possible du gestionnaire : un seul rapport `99 44 46 55` + 60 zéros après un TEST « App ».
+- l'appareil disparaît de l'USB ~1 s après ;
+- après débranchement / rebranchement, sur plusieurs ports : **plus rien ne s'énumère** (ni
+  1C1A:03D5, ni le chargeur ST 0483:DF11).
+
+Donc, sur le firmware 0x0220, `99 44 46 55` lance bien une mise à jour qui touche la flash, et
+rien ne la rattrape par l'USB seul. Explications possibles : effacement partiel (vecteurs encore
+là, code effacé), ou effacement total avec un chargeur ST V10.0, sans USB sur TSSOP20 (7.1).
+
+### 8.4 Dernière chance
+
+BOOT0 (patte 1, `PB8-BOOT0`) au 3,3 V au branchement force le chargeur ST quel que soit le contenu
+de la flash, si `BOOT_SEL` = 1 (défaut). Utile seulement si le chargeur est en V10.1 (USB sur
+PA11/PA12 en TSSOP20) : alors `dfu-util -l` doit montrer 0483:DF11, puis récupération par 7.4
+(`unprotect:force`, puis `bootstrap.bin`). En V10.0 : pas d'USB, rien à faire par ce chemin.

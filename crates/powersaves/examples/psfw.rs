@@ -33,10 +33,12 @@ fn main() {
         ["check", path] => check(path).map(|_| ()),
         ["flash", path, "--sha", sha] => flash(path, sha, None),
         ["flash", path, "--sha", sha, "--retour-datel", datel] => flash(path, sha, Some(datel)),
+        ["reprendre", path, "--sha", sha, "--depuis", from] => resume(path, sha, from),
         _ => {
             eprintln!(
                 "usage : psfw info | dump-system | dump-flash | check <image> \
-                 | flash <image> --sha <sha256> [--retour-datel <fw.bin>]"
+                 | flash <image> --sha <sha256> [--retour-datel <fw.bin>] \
+                 | reprendre <image> --sha <sha256> --depuis <n° du 1er paquet à envoyer>"
             );
             std::process::exit(2);
         }
@@ -262,16 +264,72 @@ fn flash(path: &str, sha: &str, datel_back: Option<&str>) -> R<()> {
     }
     drop(shield);
     drop(ps);
+    finish(&img)
+}
+
+/// Après un envoi complet : réouverture, puis vérification du firmware qui tourne.
+fn finish(img: &Image) -> R<()> {
     println!("Envoyé. Attente du redémarrage…");
     let (mut ps, gone) = firmware::reopen(Duration::from_secs(15))?;
     if !gone {
         println!("(débranchement non vu : on vérifie quel firmware tourne)");
     }
-    let fw = firmware::verify(&mut ps, &img, progress(img.bytes().len()))?;
+    let fw = firmware::verify(&mut ps, img, progress(img.bytes().len()))?;
     show(&fw);
     match fw {
         Firmware::Ours(_) => println!("OK : flash relue, identique à l'image."),
         Firmware::Datel => println!("OK : firmware Datel de retour, TEST répond « App » (pas de relecture possible)."),
     }
     Ok(())
+}
+
+/// Reprise d'un envoi depuis Datel interrompu (doc firmware §7.6) : la PowerSaves n'a pas été
+/// débranchée, le chargeur Datel attend encore la suite. Rien d'autre que les paquets restants
+/// n'est envoyé (pas de TEST : il serait écrit en flash comme un paquet de données).
+fn resume(path: &str, sha: &str, from: &str) -> R<()> {
+    let img = check(path)?;
+    if !sha.trim().eq_ignore_ascii_case(&img.sha256_hex()) {
+        return Err(format!("SHA-256 de l'image différent de --sha {sha} : rien n'est envoyé").into());
+    }
+    let from: usize = from.parse().map_err(|_| format!("--depuis {from} : nombre attendu"))?;
+    let total = img.bytes().len() / 64;
+    if !(10..=total).contains(&from) {
+        return Err(format!("--depuis {from} : doit être entre 10 et {total}").into());
+    }
+    println!();
+    println!("Reprise de l'envoi depuis le chargeur Datel : paquets {from} à {total} seulement.");
+    println!("À n'utiliser que si l'envoi précédent s'est arrêté après le paquet {} ET que la", from - 1);
+    println!("PowerSaves n'a PAS été débranchée depuis. Ne pas la débrancher maintenant.");
+    println!("Pour confirmer, tape exactement : {}", img.confirmation_phrase());
+    let line = ask("> ")?;
+    let confirm = Confirm::from_typed(&line, &img, Some(sha))?;
+    // Ouverture seule : rien n'est envoyé à l'appareil avant les paquets.
+    let mut ps = PowerSaves::open_exclusive()?;
+    let shield = Shield::up();
+    let sent = firmware::resume_datel(&mut ps, &img, confirm, from, |i, n| {
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\r  envoi {i}/{n} paquets");
+        if i == n {
+            let _ = writeln!(out);
+        }
+        let _ = out.flush();
+    });
+    match sent {
+        Ok(retries) => {
+            if retries > 0 {
+                println!("({retries} renvoi(s) de paquet refusé par l'USB)");
+            }
+        }
+        Err(e) => {
+            let mut err = std::io::stderr();
+            let _ = writeln!(err);
+            let _ = writeln!(err, "LA REPRISE A ÉCHOUÉ : {e}");
+            let _ = writeln!(err, "Ne débranche pas la PowerSaves et ne relance rien. Note ce message.");
+            drop(shield);
+            std::process::exit(3);
+        }
+    }
+    drop(shield);
+    drop(ps);
+    finish(&img)
 }
