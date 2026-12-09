@@ -82,6 +82,13 @@ Détails relus dans le désassemblage (décembre 2026, étape 1) :
 
 ### Risques
 
+- **Le chargeur Datel se bloque à jamais sur toute autre activité USB pendant la réception**
+  (boucle 0x200002F8, relu en décembre 2026) : il lit `USB_ISTR` ; si `CTR` est levé pour
+  l'endpoint 0 (requête de contrôle) ou pour l'endpoint 1 sans `CTR_RX` (rapport IN terminé), il
+  relit `ISTR` sans jamais effacer le drapeau (0x2000031C → 0x20000314 → 0x2000031C, et `bge` à
+  0x20000346). Le mot 0 étant écrit en premier, un blocage laisse une flash partielle avec des
+  vecteurs valides. D'où, côté hôte : ouverture exclusive, 100 ms de silence avant `99`, aucun
+  autre programme ni outil d'inventaire USB pendant l'envoi, pas d'interruption (Ctrl-C, veille).
 - L'effacement est total et immédiat. Transfert coupé ou firmware qui ne démarre pas = plus d'USB
   applicatif : récupération uniquement par le chargeur ST (BOOT0).
 - Notre firmware doit garder une commande de mise à jour équivalente (même format `99 N`) pour que les
@@ -389,23 +396,34 @@ chemin d'envoi, limité à `TEST`, `0xE0` et `99`), et outil `cargo run --exampl
 | `psfw info` | `TEST` puis `0xE0` : firmware Datel ou open source, protection, parité RAM, chargeur ST, compteur d'échecs, UID |
 | `psfw dump-system` | mémoire système (chargeur ST + option bytes) vers `backups/powersaves/` (open source seulement) |
 | `psfw dump-flash` | flash entière vers `backups/powersaves/` (open source seulement) |
-| `psfw flash <image>` | voir ci-dessous |
+| `psfw flash <image> --sha <sha256> [--retour-datel <fw.bin>]` | voir ci-dessous |
 
 `flash`, dans l'ordre :
-1. image contrôlée (mêmes contrôles de vecteurs que le firmware, `ps_proto::update::check_vectors`),
-   complétée en `FF` jusqu'à N × 1024 ;
-2. `TEST` → « App », sinon rien ne part ; identification par `0xE0` (pas de réponse = Datel) ;
-3. firmware open source : la flash actuelle est relue et sauvegardée (horodatée) avant tout ;
-4. confirmation : taper exactement `FLASHER <8 premiers caractères du SHA-256>` (liée à l'image :
-   une confirmation ne vaut pas pour une autre image) ;
-5. `99 N` (octet 1 = N, reste à zéro), pause de 200 ms, N × 16 paquets de 64 octets ;
-6. réouverture (jusqu'à 15 s), `TEST` → « App », puis relecture de toute l'image par `0xE0` et
-   comparaison (firmware open source ; le firmware Datel ne se relit pas).
+1. image contrôlée (mêmes contrôles de vecteurs que le firmware, `ps_proto::update::check_vectors`,
+   vecteurs dans le fichier lui-même), complétée en `FF` jusqu'à N × 1024 ; son SHA-256 doit
+   valoir `--sha` ;
+2. demande de retirer la cartouche, de fermer tout autre programme et de rebrancher la PowerSaves
+   (état du firmware Datel remis à zéro), puis **ouverture exclusive** ;
+3. `TEST` → « App », sinon rien ne part ; identification par `0xE0` (pas de réponse = Datel,
+   revérifié par un second `TEST`) ;
+4. firmware Datel : `--retour-datel` obligatoire (SHA-256 du v1.55 vérifié, copie dans
+   `backups/powersaves/`) ; firmware open source : flash actuelle lue deux fois, comparée, sauvegardée ;
+5. confirmation : taper exactement `FLASHER <8 premiers caractères du SHA-256>` (liée à l'image) ;
+6. juste avant : réidentification (doit être le firmware affiché), 100 ms de silence ; Ctrl-C et
+   SIGTERM ignorés, veille empêchée (`caffeinate`) ; `99 N` (octet 1 = N, reste à zéro), pause de
+   200 ms, N × 16 paquets de 64 octets. Échec en cours d'envoi depuis Datel : message dédié, aucun
+   nouvel essai automatique ;
+7. réouverture (exclusive, jusqu'à 15 s, débranchement attendu 3 s), `TEST` → « App » (3 essais),
+   le firmware doit être celui de l'image (Datel seulement pour l'image Datel v1.55), puis pour le
+   nôtre relecture de toute l'image par `0xE0` et comparaison.
 
 Tests sans matériel (`cargo test -p powersaves`) : un faux appareil fait tourner le vrai moteur et
 le vrai `Updater` de `ps-proto` sur une flash en mémoire, un autre imite le chargeur Datel. Envoi
 depuis Datel puis relecture, envoi par notre firmware, relecture qui détecte un octet faux, USB
-coupé (mot 0 resté vide), rien ne part sans « App », confirmation d'une autre image refusée,
+coupé (mot 0 resté vide), rien ne part sans « App » (appareil muet, second `TEST` muet, Datel au
+milieu d'une commande `0x15` d'un autre programme), réponse à `0xE0` inattendue, firmware changé
+depuis l'affichage, remplacement de Datel sans SHA complet, `99` pas pris (firmware inattendu à la
+vérification), vecteurs pointant dans le remplissage, confirmation d'une autre image refusée,
 lectures mémoire en fin de zone et hors zone, rapports identiques à `ps_proto::report::build`,
 renvoi de l'image Datel (avec `PS_DATEL_FW`).
 
@@ -413,8 +431,8 @@ renvoi de l'image Datel (avec `PS_DATEL_FW`).
 avant) :
 1. `psfw info` : doit dire « Datel » ;
 2. `emu/check.sh <fw.bin>` tout vert, puis `psfw check bootstrap.bin` (noter le SHA-256) ;
-3. Mac sur secteur, veille désactivée, PowerSaves branchée en direct, rien d'autre qui l'utilise ;
-4. **go de Kévin**, puis `psfw flash bootstrap.bin` ;
+3. Mac sur secteur, PowerSaves branchée en direct, cartouche retirée, rien d'autre qui l'utilise ;
+4. **go de Kévin**, puis `psfw flash bootstrap.bin --sha <sha> --retour-datel <fw.bin>` ;
 5. `psfw info` : protection, parité RAM, identifiant du chargeur ;
 6. `psfw dump-system`, puis désassemblage du chargeur ST (version, comportement en niveau 1,
    §7.4) avant tout autre envoi.

@@ -69,7 +69,10 @@ pub struct HidTransport(hidapi::HidDevice);
 
 impl Transport for HidTransport {
     fn write(&mut self, report: &[u8; OUT_REPORT]) -> Result<()> {
-        self.0.write(report).map_err(|e| Error::Hid(e.to_string()))?;
+        let n = self.0.write(report).map_err(|e| Error::Hid(e.to_string()))?;
+        if n != OUT_REPORT {
+            return Err(Error::Hid(format!("rapport envoyé en partie ({n} octets sur {OUT_REPORT})")));
+        }
         Ok(())
     }
     fn read(&mut self, buf: &mut [u8; 64], timeout: Duration) -> Result<usize> {
@@ -201,6 +204,22 @@ impl PowerSaves<HidTransport> {
         let dev = api.open(VID, PID).map_err(|_| Error::NotFound)?;
         Ok(Self { t: HidTransport(dev), write_locked: false })
     }
+
+    /// Ouvre la PowerSaves en exclusivité (macOS) : aucun autre processus ne peut lui parler.
+    /// Pour la mise à jour du firmware ([`firmware::flash`]).
+    pub fn open_exclusive() -> Result<Self> {
+        let api = hidapi::HidApi::new().map_err(|e| Error::Hid(e.to_string()))?;
+        #[cfg(target_os = "macos")]
+        api.set_open_exclusive(true);
+        let dev = api.open(VID, PID).map_err(|_| Error::NotFound)?;
+        Ok(Self { t: HidTransport(dev), write_locked: false })
+    }
+}
+
+/// La PowerSaves est-elle énumérée par le système ?
+pub fn present() -> Result<bool> {
+    let api = hidapi::HidApi::new().map_err(|e| Error::Hid(e.to_string()))?;
+    Ok(api.device_list().any(|d| d.vendor_id() == VID && d.product_id() == PID))
 }
 
 impl<T: Transport> PowerSaves<T> {

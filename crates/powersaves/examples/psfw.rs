@@ -5,8 +5,13 @@
 //! cargo run --example psfw -- dump-system          # lecture seule : chargeur ST (firmware open source)
 //! cargo run --example psfw -- dump-flash           # lecture seule : flash (firmware open source)
 //! cargo run --example psfw -- check  image.bin     # contrôle l'image, sans rien envoyer
-//! cargo run --example psfw -- flash  image.bin     # EFFACE ET RÉÉCRIT la flash, après confirmation
+//! cargo run --example psfw -- flash  image.bin --sha <sha256> [--retour-datel fw.bin]
+//!                                                 # EFFACE ET RÉÉCRIT la flash, après confirmation
 //! ```
+//!
+//! `--sha` : SHA-256 complet attendu de l'image (noté après `emu/check.sh` et `psfw check`).
+//! `--retour-datel` : obligatoire pour remplacer le firmware Datel, l'image Datel v1.55 réextraite
+//! (doc firmware §2), copiée dans `backups/powersaves/` pour pouvoir revenir en arrière.
 //!
 //! Les dumps vont dans `backups/powersaves/` (ignoré par git : la mémoire système contient le
 //! chargeur ST, propriétaire).
@@ -26,9 +31,13 @@ fn main() {
         ["dump-system"] => dump(true),
         ["dump-flash"] => dump(false),
         ["check", path] => check(path).map(|_| ()),
-        ["flash", path] => flash(path),
+        ["flash", path, "--sha", sha] => flash(path, sha, None),
+        ["flash", path, "--sha", sha, "--retour-datel", datel] => flash(path, sha, Some(datel)),
         _ => {
-            eprintln!("usage : psfw info | dump-system | dump-flash | check <image> | flash <image>");
+            eprintln!(
+                "usage : psfw info | dump-system | dump-flash | check <image> \
+                 | flash <image> --sha <sha256> [--retour-datel <fw.bin>]"
+            );
             std::process::exit(2);
         }
     };
@@ -108,51 +117,139 @@ fn check(path: &str) -> R<Image> {
     Ok(img)
 }
 
-fn flash(path: &str) -> R<()> {
+/// Réponse de l'utilisateur sur une ligne.
+fn ask(prompt: &str) -> R<String> {
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line)
+}
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const SIG_IGN: usize = 1;
+const SIG_DFL: usize = 0;
+
+/// Pendant l'envoi : Ctrl-C et SIGTERM ignorés, veille du Mac empêchée (`caffeinate`). Le
+/// chargeur Datel attend les paquets sans délai maximal : une interruption le laisserait avec
+/// une flash à moitié écrite.
+struct Shield(Option<std::process::Child>);
+
+impl Shield {
+    fn up() -> Self {
+        unsafe {
+            signal(SIGINT, SIG_IGN);
+            signal(SIGTERM, SIG_IGN);
+        }
+        let pid = std::process::id().to_string();
+        let child = std::process::Command::new("caffeinate").args(["-i", "-s", "-w", &pid]).spawn().ok();
+        if child.is_none() {
+            eprintln!("(caffeinate indisponible : garder le Mac éveillé)");
+        }
+        Self(child)
+    }
+}
+
+impl Drop for Shield {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        unsafe {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGTERM, SIG_DFL);
+        }
+    }
+}
+
+fn flash(path: &str, sha: &str, datel_back: Option<&str>) -> R<()> {
     let img = check(path)?;
-    let mut ps = PowerSaves::open()?;
+    if !sha.trim().eq_ignore_ascii_case(&img.sha256_hex()) {
+        return Err(format!("SHA-256 de l'image différent de --sha {sha} : rien n'est envoyé").into());
+    }
+    println!();
+    println!("Avant de continuer :");
+    println!("  1. retire la cartouche de la PowerSaves ;");
+    println!("  2. ferme tout ce qui pourrait lui parler (appli, autre terminal, outil d'inventaire USB) ;");
+    println!("  3. débranche puis rebranche la PowerSaves, en direct sur le Mac ;");
+    println!("  4. Mac sur secteur.");
+    ask("Entrée quand c'est fait > ")?;
+    // Exclusif : plus personne d'autre ne peut parler à la PowerSaves pendant la mise à jour.
+    let mut ps = PowerSaves::open_exclusive()?;
     let fw = ps.firmware()?;
     show(&fw);
     match &fw {
         Firmware::Datel => {
+            let Some(back) = datel_back else {
+                return Err("remplacer le firmware Datel demande --retour-datel <fw.bin> (image Datel v1.55 réextraite)".into());
+            };
+            let back = Image::parse(&std::fs::read(back)?)?;
+            if !back.is_datel_v155() {
+                return Err(format!("--retour-datel : SHA-256 {} au lieu de {}", back.sha256_hex(), firmware::DATEL_V155_SHA256).into());
+            }
+            let p = out_path("datel-v155")?;
+            std::fs::write(&p, &back.bytes()[..back.raw_len()])?;
+            println!("Image Datel de retour copiée : {}", p.display());
             println!();
-            println!("ATTENTION : le firmware Datel écrit dans l'ordre, sans filet. Si le transfert est");
-            println!("coupé, la PowerSaves ne démarre plus : récupération seulement par le chargeur ST.");
-            println!("Ne pas débrancher, ne pas mettre le Mac en veille pendant l'envoi.");
+            println!("ATTENTION : le chargeur Datel écrit dans l'ordre, sans filet ni délai maximal. Si l'envoi");
+            println!("(moins d'une seconde) est interrompu, la PowerSaves ne démarre plus : récupération");
+            println!("seulement par le chargeur ST. Ne pas débrancher, ne rien lancer d'autre pendant l'envoi.");
         }
         Firmware::Ours(_) => {
-            println!("Sauvegarde de la flash actuelle avant effacement…");
-            let cur = ps.read_memory(0x0800_0000, 0x8000, progress(0x8000))?;
+            println!("Sauvegarde de la flash actuelle avant effacement (deux lectures comparées)…");
+            let a = ps.read_memory(0x0800_0000, 0x8000, progress(0x8000))?;
+            let b = ps.read_memory(0x0800_0000, 0x8000, progress(0x8000))?;
+            if a != b {
+                return Err("les deux lectures de la flash diffèrent : rien n'est envoyé".into());
+            }
             let p = out_path("flash-avant-maj")?;
-            std::fs::write(&p, &cur)?;
+            std::fs::write(&p, &a)?;
             println!("  {}", p.display());
         }
     }
     println!();
     println!("Toute la flash de la PowerSaves va être EFFACÉE puis réécrite avec cette image.");
     println!("Pour confirmer, tape exactement : {}", img.confirmation_phrase());
-    print!("> ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    let confirm = Confirm::from_typed(&line, &img)?;
+    let line = ask("> ")?;
+    let confirm = Confirm::from_typed(&line, &img, Some(sha))?;
 
     let total = img.bytes().len() / 64;
-    firmware::flash(&mut ps, &img, &confirm, |i, n| {
+    let shield = Shield::up();
+    let sent = firmware::flash(&mut ps, &img, confirm, &fw, |i, n| {
         print!("\r  envoi {i}/{n} paquets");
         let _ = std::io::stdout().flush();
         if i == total {
             println!();
         }
-    })?;
+    });
+    if let Err(e) = sent {
+        println!();
+        if fw == Firmware::Datel {
+            eprintln!("L'ENVOI A ÉCHOUÉ EN COURS ROUTE DEPUIS LE FIRMWARE DATEL : {e}");
+            eprintln!("Ne débranche pas la PowerSaves et ne relance rien. Note ce message, et on regarde");
+            eprintln!("ensemble (la flash peut être à moitié écrite ; récupération : doc firmware §7.4).");
+            drop(shield);
+            std::process::exit(3);
+        }
+        return Err(e.into());
+    }
+    drop(shield);
     drop(ps);
     println!("Envoyé. Attente du redémarrage…");
-    let mut ps = firmware::reopen(Duration::from_secs(15))?;
+    let (mut ps, gone) = firmware::reopen(Duration::from_secs(15))?;
+    if !gone {
+        println!("(débranchement non vu : on vérifie quel firmware tourne)");
+    }
     let fw = firmware::verify(&mut ps, &img, progress(img.bytes().len()))?;
     show(&fw);
     match fw {
         Firmware::Ours(_) => println!("OK : flash relue, identique à l'image."),
-        Firmware::Datel => println!("OK : TEST répond « App » (firmware Datel : pas de relecture possible)."),
+        Firmware::Datel => println!("OK : firmware Datel de retour, TEST répond « App » (pas de relecture possible)."),
     }
     Ok(())
 }
