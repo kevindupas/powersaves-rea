@@ -12,6 +12,12 @@ cortex-m-rt = "0.7.5"
 stm32-usbd = "0.8.0"
 usb-device = "0.3.2"
 
+[features]
+# Variantes pour l'émulation seulement (jamais envoyées à la carte) : lancent directement la
+# mise à jour de 12 Ko ou le filet juste après l'init.
+emu-update = []
+emu-net = []
+
 [profile.release]
 opt-level = "s"
 lto = true

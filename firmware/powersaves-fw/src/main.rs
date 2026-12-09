@@ -70,6 +70,10 @@ fn hex(n: u8) -> u8 {
     if n < 10 { b'0' + n } else { b'A' + n - 10 }
 }
 
+/// Taille de mise à jour utilisée par la variante d'émulation `emu-update`.
+#[cfg(feature = "emu-update")]
+const EMU_KB: u8 = 12;
+
 /// `08` / `09` : débranche (pull-up D+ coupé) puis redémarre, comme Datel.
 fn reboot() -> ! {
     reg::clr(reg::usb::BCDR, reg::usb::BCDR_DPPU);
@@ -78,6 +82,7 @@ fn reboot() -> ! {
 }
 
 #[entry]
+#[cfg_attr(feature = "emu-net", allow(unreachable_code))]
 fn main() -> ! {
     boot::start();
     if !init::clock() {
@@ -87,6 +92,16 @@ fn main() -> ! {
     init::usb_clock();
     init::watchdog();
     init::systick();
+
+    #[cfg(feature = "emu-update")]
+    {
+        // Émulation seulement : mise à jour de EMU_KB Ko dès le démarrage.
+        if let Ok(mut u) = Updater::new(EMU_KB) {
+            ram::update(&mut u);
+        }
+    }
+    #[cfg(feature = "emu-net")]
+    ram::net();
 
     let bus: &'static UsbBusAllocator<UsbBus<Usb>> =
         cortex_m::singleton!(: UsbBusAllocator<UsbBus<Usb>> = UsbBus::new(Usb)).unwrap();
