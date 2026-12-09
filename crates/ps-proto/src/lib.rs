@@ -8,6 +8,7 @@
 //! (firmware Datel v1.55 désassemblé).
 #![cfg_attr(not(test), no_std)]
 
+pub mod boot;
 pub mod engine;
 pub mod report;
 pub mod update;
