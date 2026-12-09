@@ -1,0 +1,7 @@
+[package]
+name = "ps-proto"
+version = "0.1.0"
+edition = "2024"
+description = "Logique du firmware PowerSaves (rapports HID, commandes, mise à jour), sans matériel"
+
+[dependencies]
