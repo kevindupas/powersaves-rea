@@ -259,11 +259,22 @@ st.com, hors dépôt).
 - Note AN2606 : impossible de sauter vers le chargeur ST depuis le code utilisateur, sauf si le
   premier mot de la flash est vide. D'où notre filet : effacer la page 0 puis `OBL_LAUNCH`.
 
-**Point ouvert : remap PA11/PA12.** Sur TSSOP20, l'USB exige `PA11_PA12_RMP` (bit 4 de
-`SYSCFG_CFGR1`, RM0091 §9.1.1 et note 5 de la table 13). Or le seul accès à SYSCFG trouvé dans le
-firmware Datel (fonction 0x0800111C, appelée en 0x080002E2 avec r0 = 3) règle `MEM_MODE` = 3
-(SRAM en 0x00000000), pas le bit 4. À éclaircir avant d'écrire l'init USB : relever par émulation
-toutes les écritures registres de l'init Datel.
+**Remap PA11/PA12 : Datel ne le fait pas, et l'USB marche.** La doc (RM0091 §9.1.1, note 5 de la
+table 13) et le forum ST disent que l'USB sur TSSOP20 exige `PA11_PA12_RMP` (bit 4 de
+`SYSCFG_CFGR1`). Relevé par émulation (Unicorn) de toutes les écritures registres de l'init Datel,
+du reset jusqu'à la boucle principale :
+- vecteurs copiés de 0x08000000 vers 0x20000000 (0xC0 octets), puis `SYSCFG_CFGR1` = 3
+  (`MEM_MODE` = SRAM en 0) ;
+- **`RCC_APB2ENR` n'est jamais écrit** : SYSCFG reste sans horloge, l'écriture précédente est très
+  probablement ignorée (sans conséquence : les vecteurs en flash sont les mêmes) ;
+- aucun remap PA11/PA12 ;
+- `RCC_AHBENR` = 0x004E0000 (GPIOA, B, C, F), `RCC_APB1ENR` |= USBEN puis CRSEN,
+  `RCC_CFGR3` = 0 (USB sur HSI48), `RCC_CR2` = HSI48ON, `FLASH_ACR` = 0x11, `RCC_CFGR` SW = HSI48 ;
+- CRS : `CRS_CFGR` SYNCSRC = USB SOF, `CRS_CR` AUTOTRIMEN puis CEN ;
+- USB : `USB_CNTR` FRES puis 0, `ISTR` = 0, `BTABLE` = 0, `CNTR` = 0xBF00, `USB_BCDR` DPPU.
+
+Décision : notre init reproduit exactement celle de Datel (pas de remap, pas de SYSCFG), puisque
+c'est elle qui marche sur cette carte. Le chargeur ST, lui, gère seul ses broches (V10.1+).
 
 ### 7.2 Langage et structure
 
