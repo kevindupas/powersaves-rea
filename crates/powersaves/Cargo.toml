@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ps-proto = { path = "../ps-proto" }
 hidapi = "2.6.7"
 sha2 = "0.11.3"
 thiserror = "2.0.21"

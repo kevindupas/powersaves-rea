@@ -6,9 +6,13 @@
 //!
 //! **Lecture seule pour l'instant.** Toute commande qui n'est pas dans la liste blanche de
 //! [`check_read_only`] est refusée avant d'atteindre l'USB : aucune écriture, aucun effacement,
-//! aucune commande de mise à jour du firmware ne peut partir.
+//! aucune commande de mise à jour du firmware ne peut partir par ce chemin. La mise à jour du
+//! firmware de la PowerSaves est dans le module séparé [`firmware`], qui exige une confirmation
+//! explicite.
 
 use std::time::Duration;
+
+pub mod firmware;
 
 /// Identifiants USB de la PowerSaves (Datel « 3DS Powersaves »).
 pub const VID: u16 = 0x1C1A;

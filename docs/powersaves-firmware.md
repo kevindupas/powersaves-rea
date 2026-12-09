@@ -378,6 +378,47 @@ par notre `0x99`. L'empty check le protège d'un transfert coupé ; une image tr
 mais au code cassé (vecteurs valides) n'est rattrapée que par le filet : le firmware n° 2 garde
 donc `ps_proto::boot` (surveillance du démarrage et filet) tel quel.
 
+### 7.6 Outil d'envoi (étape 4)
+
+Module `crates/powersaves/src/firmware.rs`, séparé de la liste blanche de lecture seule (son propre
+chemin d'envoi, limité à `TEST`, `0xE0` et `99`), et outil `cargo run --example psfw` :
+
+| Commande | Effet |
+|---|---|
+| `psfw check <image>` | contrôle l'image (≤ 32 Ko, vecteurs, SHA-256), **n'ouvre pas la PowerSaves** |
+| `psfw info` | `TEST` puis `0xE0` : firmware Datel ou open source, protection, parité RAM, chargeur ST, compteur d'échecs, UID |
+| `psfw dump-system` | mémoire système (chargeur ST + option bytes) vers `backups/powersaves/` (open source seulement) |
+| `psfw dump-flash` | flash entière vers `backups/powersaves/` (open source seulement) |
+| `psfw flash <image>` | voir ci-dessous |
+
+`flash`, dans l'ordre :
+1. image contrôlée (mêmes contrôles de vecteurs que le firmware, `ps_proto::update::check_vectors`),
+   complétée en `FF` jusqu'à N × 1024 ;
+2. `TEST` → « App », sinon rien ne part ; identification par `0xE0` (pas de réponse = Datel) ;
+3. firmware open source : la flash actuelle est relue et sauvegardée (horodatée) avant tout ;
+4. confirmation : taper exactement `FLASHER <8 premiers caractères du SHA-256>` (liée à l'image :
+   une confirmation ne vaut pas pour une autre image) ;
+5. `99 N` (octet 1 = N, reste à zéro), pause de 200 ms, N × 16 paquets de 64 octets ;
+6. réouverture (jusqu'à 15 s), `TEST` → « App », puis relecture de toute l'image par `0xE0` et
+   comparaison (firmware open source ; le firmware Datel ne se relit pas).
+
+Tests sans matériel (`cargo test -p powersaves`) : un faux appareil fait tourner le vrai moteur et
+le vrai `Updater` de `ps-proto` sur une flash en mémoire, un autre imite le chargeur Datel. Envoi
+depuis Datel puis relecture, envoi par notre firmware, relecture qui détecte un octet faux, USB
+coupé (mot 0 resté vide), rien ne part sans « App », confirmation d'une autre image refusée,
+lectures mémoire en fin de zone et hors zone, rapports identiques à `ps_proto::report::build`,
+renvoi de l'image Datel (avec `PS_DATEL_FW`).
+
+**Déroulé prévu du premier envoi** (chaque étape qui touche la flash : go explicite de Kévin juste
+avant) :
+1. `psfw info` : doit dire « Datel » ;
+2. `emu/check.sh <fw.bin>` tout vert, puis `psfw check bootstrap.bin` (noter le SHA-256) ;
+3. Mac sur secteur, veille désactivée, PowerSaves branchée en direct, rien d'autre qui l'utilise ;
+4. **go de Kévin**, puis `psfw flash bootstrap.bin` ;
+5. `psfw info` : protection, parité RAM, identifiant du chargeur ;
+6. `psfw dump-system`, puis désassemblage du chargeur ST (version, comportement en niveau 1,
+   §7.4) avant tout autre envoi.
+
 ### 7.5 Tests : chaque point vérifié par deux méthodes indépendantes
 
 | Quoi | Vérif 1 | Vérif 2 |
