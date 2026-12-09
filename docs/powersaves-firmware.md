@@ -86,15 +86,12 @@ Détails relus dans le désassemblage (décembre 2026, étape 1) :
   applicatif : récupération uniquement par le chargeur ST (BOOT0).
 - Notre firmware doit garder une commande de mise à jour équivalente (même format `99 N`) pour que les
   mises à jour suivantes passent par l'USB, et que le logiciel Datel puisse remettre son firmware.
-- **Piste à vérifier dans RM0091 (et AN2606) : « empty check » des STM32F04x.** Si le premier mot de
-  la flash vaut `FFFFFFFF`, la puce démarrerait d'elle-même sur le chargeur ST (DFU USB), sans
-  BOOT0. Un envoi coupé avant l'écriture du premier mot retomberait donc tout seul en DFU.
-  - Pour en profiter, notre outil et notre gestionnaire `0x99` doivent écrire le **premier paquet
-    (table des vecteurs) en dernier**.
+- **« Empty check » des STM32F04x : confirmé** (RM0091 rev 10 §2.5, AN2606 rev 71 pattern 6 et
+  §16). Voir section 7.1 pour les conditions exactes.
+  - Pour en profiter, notre gestionnaire `0x99` écrit la **page 0 (table des vecteurs) en
+    dernier**.
   - Le chargeur Datel écrit dans l'ordre (0x08000000 d'abord) : le premier flash n'en profite pas,
     seulement nos propres mises à jour ensuite.
-  - À confirmer aussi : conditions exactes (option bytes nBOOT0/nBOOT_SEL, niveau de BOOT0/PB8), et
-    si la vérification a lieu à chaque reset ou seulement à la mise sous tension.
 
 ## 5. À faire (dans l'ordre)
 
@@ -102,9 +99,9 @@ Détails relus dans le désassemblage (décembre 2026, étape 1) :
    section 6.
 2. ~~Vérifier l'octet N et la taille des paquets.~~ Fait côté firmware (section 4). Côté logiciel
    Datel : pas d'envoi `0x99` trouvé, voir section 4.
-3. Repérer BOOT0 (fiche technique) et préparer le filet de secours.
-4. Écrire le firmware (Rust, embassy-stm32 ou équivalent), même protocole USB que
-   `crates/powersaves`, avec le délai ~60 µs après `00` (cartes IR), et la commande `99 N`.
+3. ~~Repérer BOOT0 (fiche technique) et préparer le filet de secours.~~ Fait : section 7.
+4. Écrire le firmware (plan : section 7), même protocole USB que `crates/powersaves`, avec le
+   délai ~60 µs après `00` (cartes IR), et la commande `99 N`.
 5. Outil d'envoi dans la crate `powersaves` (hors liste blanche lecture seule : module séparé,
    confirmation explicite), puis plugin dans l'appli.
 
@@ -238,3 +235,82 @@ Défauts du firmware Datel à ne pas reproduire :
 - Garder `0x99 N` avec le même format (N ≤ 32), pour que les mises à jour suivantes passent par
   l'USB et qu'on puisse remettre le firmware Datel.
 - Ne pas toucher aux option bytes, ni à PA13/PA14 (SWD).
+
+## 7. Plan du firmware (étape 2, validé décembre 2026)
+
+### 7.1 Vérifications dans la doc ST
+
+Sources : RM0091 rev 10, AN2606 rev 71, fiche STM32F042x4/x6 DocID025832 rev 5 (téléchargées sur
+st.com, hors dépôt).
+
+- **Empty check** (RM0091 §2.5, F04x et F09x seulement) : un flag interne est mis à jour **au
+  chargement des option bytes** (mise sous tension, ou bit `OBL_LAUNCH` de `FLASH_CR`). Il vaut 1
+  si le mot à 0x08000000 se lit `FFFFFFFF`. Si BOOT0 désigne la flash principale et que le flag
+  vaut 1, la puce démarre sur le chargeur ST. Un reset NVIC ne recharge **pas** le flag.
+- **BOOT0** (DocID025832 table 13) : TSSOP20 pin 1 = `PB8-BOOT0`. BOOT0 vient de la broche si
+  `BOOT_SEL` = 1, sinon du bit `nBOOT0` des option bytes (RM0091 §2.5 et §4). Inutilisable sans
+  toucher la carte : seul l'empty check compte pour nous.
+- **Chargeur ST** (AN2606 §16) : 13 Ko à 0x1FFFC400, 6 Ko de RAM, HSI48 + CRS, USART1, USART2,
+  I2C1, **DFU USB**. Sur TSSOP20, l'USB passe par PA11/PA12 remappées sur les broches 17/18 : le
+  chargeur ne le gère qu'à partir de la **V10.1** (« dynamic support of USART/USB interfaces on
+  PA11/12 IOs for small packages »). Défaut connu de la V10.1 : échecs avec certains contrôleurs
+  USB rapides, contournement par un hub. Octet de version : 0x1FFFF6A6 (AN2606, table des
+  versions, valeur attendue 0xA1).
+- Note AN2606 : impossible de sauter vers le chargeur ST depuis le code utilisateur, sauf si le
+  premier mot de la flash est vide. D'où notre filet : effacer la page 0 puis `OBL_LAUNCH`.
+
+**Point ouvert : remap PA11/PA12.** Sur TSSOP20, l'USB exige `PA11_PA12_RMP` (bit 4 de
+`SYSCFG_CFGR1`, RM0091 §9.1.1 et note 5 de la table 13). Or le seul accès à SYSCFG trouvé dans le
+firmware Datel (fonction 0x0800111C, appelée en 0x080002E2 avec r0 = 3) règle `MEM_MODE` = 3
+(SRAM en 0x00000000), pas le bit 4. À éclaircir avant d'écrire l'init USB : relever par émulation
+toutes les écritures registres de l'init Datel.
+
+### 7.2 Langage et structure
+
+Rust `no_std`, `stm32f0xx-hal` (feature `stm32f042`), `usb-device` + `stm32-usbd`. Même langage que
+`crates/powersaves`, pile USB éprouvée sur F042, logique testable sur le Mac. Classe HID écrite à la
+main pour reproduire au bit près le descripteur Datel.
+
+- `crates/ps-proto` (`no_std`, logique pure, testée sur le Mac) : parsing des rapports, commandes
+  sur plusieurs rapports, machine à états, planificateur de mise à jour.
+- `firmware/powersaves-fw` (cible `thumbv6m-none-eabi`) : horloge HSI48 + CRS calquée sur Datel,
+  GPIO (SPI et bus ROM en logiciel), USB, flash.
+- `crates/powersaves/src/update.rs` (étape 4) : hors liste blanche, confirmation explicite.
+
+### 7.3 Mise à jour `99 N`
+
+- Même protocole côté hôte : N, puis les paquets de 64 octets dans l'ordre, N ≤ 32.
+- Le firmware garde la page 0 (1 Ko, table des vecteurs) en RAM, écrit et relit toutes les autres
+  pages, et n'écrit la page 0 qu'à la fin. Coupure en route : premier mot `FFFFFFFF`, donc chargeur
+  ST au prochain branchement.
+- Le code d'effacement et d'écriture tourne en RAM (comme Datel).
+- Jamais d'écriture des option bytes.
+
+### 7.4 Premier firmware : « bootstrap » minimal
+
+Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être minimal :
+- USB HID identique, `TEST` (0x02), `0x99` ;
+- une commande en lecture seule qui renvoie la version du chargeur ST, les option bytes et l'état
+  du remap ;
+- **filet logiciel** : sur HardFault, reset watchdog, ou « bus reset USB reçu mais pas configuré
+  en 10 s » (dans les 10 s après la mise sous tension), effacer la page 0 puis `OBL_LAUNCH`. Le
+  chargeur ST DFU démarre alors, récupérable depuis le Mac (`dfu-util`), si sa version le permet
+  (7.1).
+
+Les fonctions cartouche (SPI avec pause après `00`, bus ROM) arrivent dans le firmware n° 2, envoyé
+par notre `0x99`, donc protégé par l'empty check.
+
+### 7.5 Tests : chaque point vérifié par deux méthodes indépendantes
+
+| Quoi | Vérif 1 | Vérif 2 |
+|---|---|---|
+| Protocole | `cargo test` sur `ps-proto` | cas tirés du comportement Datel désassemblé |
+| Mise à jour | tests du planificateur | émulation (Unicorn) de la vraie routine : coupure simulée à chaque paquet, premier mot `FFFFFFFF` jusqu'à la fin |
+| Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR` | relecture du désassemblage de l'image finale |
+| USB | descripteurs comparés octet par octet à ceux de Datel (test sauté sans `fw.bin`) | émulation du reset jusqu'à l'init USB |
+| Code | relecture | revue indépendante |
+
+Répétition générale possible : renvoyer l'image Datel elle-même par `0x99` (touche la flash : go
+explicite obligatoire).
+
+**Aucun envoi tant que tout n'est pas vert, puis go explicite de Kévin juste avant.**
