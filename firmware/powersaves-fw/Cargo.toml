@@ -1,0 +1,25 @@
+[package]
+name = "powersaves-fw"
+version = "0.1.0"
+edition = "2024"
+description = "Firmware open source de la Datel PowerSaves (STM32F042F6P6)"
+publish = false
+
+[dependencies]
+ps-proto = { path = "../../crates/ps-proto" }
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+stm32-usbd = "0.8.0"
+usb-device = "0.3.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true
+panic = "abort"
+overflow-checks = false
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
