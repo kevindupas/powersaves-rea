@@ -11,7 +11,16 @@
 //! - commandes sur plusieurs rapports pour toutes les commandes de bus (Datel : 13, 14, 15, 30) ;
 //! - un rapport OUT reçu pendant une réponse l'abandonne et démarre une nouvelle commande ;
 //! - `99 N` refusé si N = 0 ou N > 32 (Datel accepte tout, et déborde de la flash) ;
-//! - commande `0xE0` (informations, lecture seule) en plus.
+//! - commande `0xE0` (informations, lecture seule) en plus ;
+//! - commandes cartouche désactivables ([`Engine::bus_enabled`], firmware « bootstrap ») : elles
+//!   sont alors consommées (y compris leurs rapports de suite) sans toucher au matériel ni répondre.
+//!
+//! Réponse à `0xE0` (un rapport) : `PSFW`, version du protocole, nombre d'attentes abandonnées
+//! (u16 LE), octet d'état, puis 56 octets :
+//! - sans argument : résumé rempli par [`Hw::info`], octet d'état = bit 0 : commandes cartouche
+//!   actives ;
+//! - avec une adresse (4 octets LE) : 56 octets de mémoire lus par [`Hw::read_mem`] si toute la
+//!   plage est dans [`readable`] (octet d'état = 1), sinon des zéros (octet d'état = 0).
 
 use crate::report::{Header, cmd};
 use crate::{REPORT, Report};
@@ -43,8 +52,22 @@ pub trait Hw {
     fn spi_xfer(&mut self, out: u8, slow: bool) -> u8;
     /// Attente active.
     fn delay_us(&mut self, us: u32);
-    /// Remplit les octets 8 à 63 de la réponse à `0xE0` (version du chargeur ST, option bytes…).
+    /// Remplit les octets 8 à 63 de la réponse à `0xE0` sans argument (option bytes, identifiant
+    /// du chargeur ST, cause du dernier reset…).
     fn info(&mut self, out: &mut [u8]);
+    /// Lit `out.len()` octets à `addr`. N'est appelée que si [`readable`] l'autorise.
+    fn read_mem(&mut self, addr: u32, out: &mut [u8]);
+}
+
+/// Zones lisibles par `0xE0` : flash (32 Ko), puis mémoire système (chargeur ST, UID) et option
+/// bytes. Que de la mémoire : aucun registre de périphérique, dont la lecture pourrait avoir un
+/// effet.
+pub const READABLE: [(u32, u32); 2] = [(0x0800_0000, 0x0800_8000), (0x1FFF_C400, 0x1FFF_F810)];
+
+/// Vrai si `len` octets à partir de `addr` sont tous dans une seule zone de [`READABLE`].
+pub fn readable(addr: u32, len: u32) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    READABLE.iter().any(|&(lo, hi)| lo <= addr && end <= hi)
 }
 
 /// Ce que le firmware doit faire après un rapport OUT.
@@ -95,12 +118,16 @@ enum State {
     Response { c: u8, left: u16, block: u16 },
     /// Un rapport `App` à envoyer.
     Test,
-    /// Un rapport d'informations à envoyer.
-    Info,
+    /// Un rapport d'informations à envoyer (résumé, ou mémoire à une adresse).
+    Info(Option<u32>),
+    /// Commande cartouche désactivée : octets de suite encore à ignorer.
+    Skip { left: u16 },
 }
 
 pub struct Engine {
     state: State,
+    /// Commandes cartouche actives (faux dans le firmware « bootstrap »).
+    pub bus_enabled: bool,
     /// Pause après un premier octet SPI `00`, en µs.
     pub ir_delay_us: u32,
     /// Attentes (D0, WIP) abandonnées depuis la mise sous tension.
@@ -115,7 +142,7 @@ impl Default for Engine {
 
 impl Engine {
     pub const fn new() -> Self {
-        Self { state: State::Idle, ir_delay_us: IR_DELAY_US, timeouts: 0 }
+        Self { state: State::Idle, bus_enabled: true, ir_delay_us: IR_DELAY_US, timeouts: 0 }
     }
 
     /// Vrai si aucune commande ni réponse n'est en cours.
@@ -133,6 +160,11 @@ impl Engine {
             self.after_bytes(c, sent + n as u16, left - n as u16, resp, hw);
             return Action::None;
         }
+        if let State::Skip { left } = self.state {
+            let left = left - (left as usize).min(REPORT) as u16;
+            self.state = if left == 0 { State::Idle } else { State::Skip { left } };
+            return Action::None;
+        }
         // Rapport reçu pendant une réponse : l'hôte l'a abandonnée. On relâche le bus.
         self.abort(hw);
 
@@ -148,9 +180,20 @@ impl Engine {
                     return Action::Update(n);
                 }
             }
-            cmd::INFO => self.state = State::Info,
+            cmd::INFO => {
+                let a = h.first_bytes(r);
+                self.state = State::Info(match a {
+                    [a0, a1, a2, a3, ..] => Some(u32::from_le_bytes([*a0, *a1, *a2, *a3])),
+                    _ => None,
+                });
+            }
             c => {
-                if let Some(bus) = bus_of(c) {
+                if bus_of(c).is_some() && !self.bus_enabled {
+                    let left = h.cmd_len - h.first_bytes(r).len() as u16;
+                    if left > 0 {
+                        self.state = State::Skip { left };
+                    }
+                } else if let Some(bus) = bus_of(c) {
                     match bus {
                         Bus::Rom => hw.rom_select(),
                         Bus::Spi => hw.spi_select(),
@@ -175,12 +218,22 @@ impl Engine {
                 self.state = State::Idle;
                 true
             }
-            State::Info => {
+            State::Info(addr) => {
                 *out = [0; REPORT];
                 out[..4].copy_from_slice(&INFO_MAGIC);
                 out[4] = PROTO_VERSION;
                 out[5..7].copy_from_slice(&self.timeouts.to_le_bytes());
-                hw.info(&mut out[8..]);
+                match addr {
+                    None => {
+                        out[7] = self.bus_enabled as u8;
+                        hw.info(&mut out[8..]);
+                    }
+                    Some(a) if readable(a, (REPORT - 8) as u32) => {
+                        out[7] = 1;
+                        hw.read_mem(a, &mut out[8..]);
+                    }
+                    Some(_) => {}
+                }
                 self.state = State::Idle;
                 true
             }
@@ -213,7 +266,7 @@ impl Engine {
                 }
                 true
             }
-            State::Idle | State::Command { .. } => false,
+            State::Idle | State::Command { .. } | State::Skip { .. } => false,
         }
     }
 

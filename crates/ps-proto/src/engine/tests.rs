@@ -16,6 +16,7 @@ enum Ev {
     Xfer(u8, bool),
     Delay(u32),
     Info,
+    ReadMem(u32, usize),
 }
 
 /// Double du matériel : journalise chaque appel.
@@ -84,6 +85,10 @@ impl Hw for Mock {
         self.log.push(Ev::Info);
         out[0] = 0xA1;
     }
+    fn read_mem(&mut self, addr: u32, out: &mut [u8]) {
+        self.log.push(Ev::ReadMem(addr, out.len()));
+        out.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8 ^ 0x5A);
+    }
 }
 
 /// Envoie une commande et récupère tous les rapports IN produits.
@@ -131,7 +136,7 @@ fn info_en_lecture_seule() {
     e.timeouts = 0x0102;
     let (_, ins) = run(&mut e, &mut hw, &build(cmd::INFO, &[], 0x40));
     assert_eq!(ins.len(), 1);
-    assert_eq!(&ins[0][..8], &[b'P', b'S', b'F', b'W', PROTO_VERSION, 0x02, 0x01, 0]);
+    assert_eq!(&ins[0][..8], &[b'P', b'S', b'F', b'W', PROTO_VERSION, 0x02, 0x01, 1]);
     assert_eq!(ins[0][8], 0xA1);
     assert_eq!(hw.log, vec![Ev::Info]);
 }
@@ -485,4 +490,78 @@ fn ctr_par_blocs_longueurs_quelconques() {
         run(&mut e, &mut hw, &build(cmd::CTR_BLOCKS, &[0; 8], resp));
         assert_eq!(hw.log, datel(resp as u32), "réponse de {resp:#X} octets");
     }
+}
+
+#[test]
+fn info_lecture_memoire_autorisee() {
+    for addr in [0x0800_0000u32, 0x0800_7FC8, 0x1FFF_C400, 0x1FFF_F6A6, 0x1FFF_F7D8] {
+        let (mut e, mut hw) = (Engine::new(), Mock::new());
+        let (_, ins) = run(&mut e, &mut hw, &build(cmd::INFO, &addr.to_le_bytes(), 0x40));
+        assert_eq!(ins.len(), 1);
+        assert_eq!(ins[0][7], 1, "{addr:#X}");
+        assert_eq!(hw.log, vec![Ev::ReadMem(addr, 56)]);
+        assert_eq!(ins[0][8], 0x5A);
+    }
+}
+
+#[test]
+fn info_lecture_memoire_refusee() {
+    for addr in [
+        0x0800_7FC9u32, // déborde de la flash de 1 octet
+        0x1FFF_C3FF,    // avant la mémoire système
+        0x1FFF_F7D9,    // déborde des option bytes
+        0x4002_1000,    // RCC : registre de périphérique
+        0x4000_5C00,    // USB
+        0x2000_0000,    // RAM
+        0xFFFF_FFF0,    // débordement de l'addition
+        0x0000_0000,    // alias de la flash : refusé aussi
+    ] {
+        let (mut e, mut hw) = (Engine::new(), Mock::new());
+        let (_, ins) = run(&mut e, &mut hw, &build(cmd::INFO, &addr.to_le_bytes(), 0x40));
+        assert_eq!(ins.len(), 1);
+        assert_eq!(ins[0][7], 0, "{addr:#X}");
+        assert!(ins[0][8..].iter().all(|&b| b == 0));
+        assert!(hw.log.is_empty(), "{addr:#X} : aucun accès");
+    }
+}
+
+#[test]
+fn info_adresse_incomplete_donne_le_resume() {
+    let (mut e, mut hw) = (Engine::new(), Mock::new());
+    run(&mut e, &mut hw, &build(cmd::INFO, &[1, 2, 3], 0x40));
+    assert_eq!(hw.log, vec![Ev::Info]);
+}
+
+#[test]
+fn bootstrap_commandes_cartouche_ignorees() {
+    let (mut e, mut hw) = (Engine::new(), Mock::new());
+    e.bus_enabled = false;
+    for c in [cmd::NTR, cmd::CTR, cmd::CTR_BLOCKS, cmd::SPI, cmd::SPI_WAIT, cmd::SPI_17] {
+        let (a, ins) = run(&mut e, &mut hw, &build(c, &[0x00, 0x03, 0, 0, 0], 0x200));
+        assert_eq!((a, ins.len()), (Action::None, 0));
+        assert!(e.idle());
+    }
+    assert!(hw.log.is_empty());
+    let (_, ins) = run(&mut e, &mut hw, &build(cmd::INFO, &[], 0x40));
+    assert_eq!(ins[0][7], 0, "bit 0 : commandes cartouche inactives");
+}
+
+#[test]
+fn bootstrap_suite_de_commande_jamais_prise_pour_99() {
+    // Commande de 200 octets : 59 + 64 + 64 + 13. Les rapports de suite commencent par 99 20 :
+    // ils doivent être avalés, pas pris pour une mise à jour.
+    let (mut e, mut hw) = (Engine::new(), Mock::new());
+    e.bus_enabled = false;
+    let first = build(cmd::SPI, &[0u8; 200], 0x40);
+    assert_eq!(e.on_out(&first, &mut hw), Action::None);
+    let mut cont = [0u8; 64];
+    cont[0] = 0x99;
+    cont[1] = 0x20;
+    for _ in 0..3 {
+        assert_eq!(e.on_out(&cont, &mut hw), Action::None);
+    }
+    assert!(e.idle());
+    // Le rapport suivant est bien une nouvelle commande.
+    assert_eq!(e.on_out(&cont, &mut hw), Action::Update(0x20));
+    assert!(hw.log.is_empty());
 }
