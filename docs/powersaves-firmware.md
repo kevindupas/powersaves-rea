@@ -165,6 +165,12 @@ Mode 0, MSB d'abord, sans aucun délai. Par bit : CLK à 0 ; MOSI = bit ; CLK à
 - `0x14` (CTR) et `0x30` : après la commande, coups d'horloge jusqu'à ce que **D0 passe à 1**. En
   `0x30`, toutes les 0x200 octets de réponse : 4 coups d'horloge puis la même attente sur D0.
   Ces attentes n'ont **aucun délai maximal** (blocage possible sans cartouche).
+  - Séquence exacte après la commande (0x08000E20) : CLK = 0, CLK = 1 (un coup complet), puis
+    CLK = 0, lecture de D0 ; tant que D0 = 0 : CLK = 1, CLK = 0, relecture ; enfin CLK = 1.
+  - En `0x30` (gestionnaire IN, 0x080008EE) : compteur remis à 0 au début, + 64 après chaque
+    rapport (même le dernier, même incomplet). Après un rapport : s'il ne reste rien, 4 coups si
+    le compteur vaut 0x200, puis /CS1 = 1 ; sinon, si le compteur vaut 0x200 : 4 coups complets,
+    même attente sur D0, compteur à 0 ; puis lecture du rapport suivant.
 
 ### 6.5 USB
 
@@ -291,11 +297,31 @@ main pour reproduire au bit près le descripteur Datel.
 ### 7.3 Mise à jour `99 N`
 
 - Même protocole côté hôte : N, puis les paquets de 64 octets dans l'ordre, N ≤ 32.
-- Le firmware garde la page 0 (1 Ko, table des vecteurs) en RAM, écrit et relit toutes les autres
-  pages, et n'écrit la page 0 qu'à la fin. Coupure en route : premier mot `FFFFFFFF`, donc chargeur
-  ST au prochain branchement.
-- Le code d'effacement et d'écriture tourne en RAM (comme Datel).
+- Le firmware (`ps-proto::update`) efface tout, vérifie que la flash est vide (mot 0 d'abord,
+  jusqu'à 4 tentatives : effacement de la page 0 puis global), programme et relit chaque mot au
+  fil de l'eau **sauf le mot 0** (pointeur de pile initial), gardé en RAM. À la fin : CRC de toute
+  l'image relue, contrôle des vecteurs (pile, reset, NMI, HardFault), puis le mot 0 en tout
+  dernier. Coupure en route : mot 0 = `FFFFFFFF`, donc chargeur ST au prochain branchement.
+- Risques résiduels (impossibles à supprimer sur STM32F0) : le mot 0 s'écrit en deux demi-mots,
+  une coupure entre les deux (~50 µs) laisse un mot ni vide ni valide ; un effacement global
+  coupé laisse un contenu indéterminé.
+- Obligations du firmware :
+  - tout le chemin de mise à jour en RAM, `Updater` construit **avant** l'effacement, aucun appel
+    vers la flash ensuite (ni `memcpy`/`memset` de compiler_builtins, ni chemin de panique) ;
+  - après une erreur comme après un succès, redémarrer par `OBL_LAUNCH` (recharge les option
+    bytes, donc l'empty check), jamais par un reset NVIC : sinon la puce démarre sur une flash
+    vide et se bloque jusqu'au débranchement ;
+  - abandonner si aucun paquet n'arrive pendant quelques secondes, et refuser un paquet de moins
+    de 64 octets (Datel arrondit) ;
+  - côté hôte (étape 4) : vérifier que l'appareil est au repos (`TEST` → « App ») juste avant
+    `99 N`, sinon une commande sur plusieurs rapports en cours avalerait `99 N` et l'image comme
+    données de bus (comportement Datel conservé).
 - Jamais d'écriture des option bytes.
+
+**Boucle principale.** Les attentes (D0 jusqu'à ~0,5 s, WIP jusqu'à ~4 s, sans cartouche ou
+puce bloquée) ne doivent pas affamer l'USB : `usb-device` est servi dans l'interruption USB
+(réponses aux requêtes de contrôle pendant une attente), le moteur de commandes tourne dans la
+boucle principale avec une file d'un rapport OUT.
 
 ### 7.4 Premier firmware : « bootstrap » minimal
 
@@ -317,9 +343,9 @@ par notre `0x99`, donc protégé par l'empty check.
 |---|---|---|
 | Protocole | `cargo test` sur `ps-proto` | cas tirés du comportement Datel désassemblé |
 | Mise à jour | tests du planificateur | émulation (Unicorn) de la vraie routine : coupure simulée à chaque paquet, premier mot `FFFFFFFF` jusqu'à la fin |
-| Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR` | relecture du désassemblage de l'image finale |
+| Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR`, aucun `bl`/`blx` du chemin de mise à jour (en RAM) vers la flash | relecture du désassemblage de l'image finale |
 | USB | descripteurs comparés octet par octet à ceux de Datel (test sauté sans `fw.bin`) | émulation du reset jusqu'à l'init USB |
-| Code | relecture | revue indépendante |
+| Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés, voir l'historique git) |
 
 Répétition générale possible : renvoyer l'image Datel elle-même par `0x99` (touche la flash : go
 explicite obligatoire).

@@ -197,8 +197,11 @@ impl Engine {
                     _ => out[..n].iter_mut().for_each(|b| *b = hw.spi_xfer(0xFF, false)),
                 }
                 let left = left - n as u16;
-                // Datel compte 64 par rapport, même le dernier.
-                block += REPORT as u16;
+                // Datel compte 64 par rapport, même le dernier. Seul `0x30` s'en sert (et le remet
+                // à zéro tous les 0x200) : ailleurs, le compter déborderait au-delà de 65 472.
+                if c == cmd::CTR_BLOCKS {
+                    block += REPORT as u16;
+                }
                 if left == 0 {
                     if c == cmd::CTR_BLOCKS && block == CTR_BLOCK {
                         hw.rom_pulses(4);
@@ -240,6 +243,7 @@ impl Engine {
         }
         match c {
             cmd::CTR | cmd::CTR_BLOCKS => {
+                // Datel 0x08000E20 : un coup d'horloge complet, puis l'attente (CLK = 0, lecture).
                 hw.rom_pulses(1);
                 self.wait_d0(hw);
             }

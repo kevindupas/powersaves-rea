@@ -425,9 +425,64 @@ fn longueur_de_commande_nulle() {
 
 #[test]
 fn reponse_maximale_sans_debordement() {
+    // Toutes les commandes de bus, pas seulement 0x30 (revue : `block` débordait en 0x13).
+    for c in [cmd::NTR, cmd::CTR, cmd::CTR_BLOCKS, cmd::SPI, cmd::SPI_WAIT, cmd::SPI_17] {
+        let (mut e, mut hw) = (Engine::new(), Mock::new());
+        hw.miso = vec![0xA5, 0x00]; // pour 0x16 : WIP libéré au premier octet FF
+        let (_, ins) = run(&mut e, &mut hw, &build(c, &[0; 8], 0xFFFF));
+        assert_eq!(ins.len(), 1024, "code {c:#04X}");
+        assert!(e.idle());
+    }
+}
+
+#[test]
+fn spi_16_avec_prefixe_infrarouge() {
     let (mut e, mut hw) = (Engine::new(), Mock::new());
-    let (_, ins) = run(&mut e, &mut hw, &build(cmd::CTR_BLOCKS, &[0; 8], 0xFFFF));
-    assert_eq!(ins.len(), 1024);
-    assert_eq!(hw.log.iter().filter(|e| **e == Ev::RomRead).count(), 0xFFFF);
-    assert!(e.idle());
+    hw.miso = vec![0xFF, 0xFF, 0x01, 0x00];
+    run(&mut e, &mut hw, &build(cmd::SPI_WAIT, &[0x00, 0x05], 0));
+    assert_eq!(
+        hw.log,
+        vec![
+            Ev::SpiSel,
+            Ev::Xfer(0x00, true),
+            Ev::Delay(IR_DELAY_US),
+            Ev::Xfer(0x05, false),
+            Ev::Xfer(0xFF, false),
+            Ev::Xfer(0xFF, false),
+            Ev::SpiRel
+        ]
+    );
+}
+
+#[test]
+fn ctr_par_blocs_longueurs_quelconques() {
+    // Modèle direct du gestionnaire IN de Datel (0x080008EE) : après chaque rapport, compteur
+    // += 64 ; reste nul => (compteur = 0x200 ? 4 coups) puis /CS1 ; sinon compteur = 0x200 =>
+    // 4 coups + attente D0, compteur = 0.
+    fn datel(resp: u32) -> Vec<Ev> {
+        let mut v = vec![Ev::RomSel, Ev::RomWrite(vec![0; 8]), Ev::Pulses(1), Ev::WaitD0];
+        let (mut left, mut count) = (resp, 0u32);
+        v.extend(reads(left.min(64) as usize));
+        loop {
+            left -= left.min(64);
+            count += 64;
+            if left == 0 {
+                if count == 0x200 {
+                    v.push(Ev::Pulses(4));
+                }
+                v.push(Ev::RomRel);
+                return v;
+            }
+            if count == 0x200 {
+                v.extend([Ev::Pulses(4), Ev::WaitD0]);
+                count = 0;
+            }
+            v.extend(reads(left.min(64) as usize));
+        }
+    }
+    for resp in [1u16, 63, 64, 65, 0x1FF, 0x200, 0x201, 0x23F, 0x3C1, 0x400, 0x1000, 0x1234] {
+        let (mut e, mut hw) = (Engine::new(), Mock::new());
+        run(&mut e, &mut hw, &build(cmd::CTR_BLOCKS, &[0; 8], resp));
+        assert_eq!(hw.log, datel(resp as u32), "réponse de {resp:#X} octets");
+    }
 }
