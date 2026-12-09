@@ -309,9 +309,10 @@ main pour reproduire au bit près le descripteur Datel.
   fil de l'eau **sauf le mot 0** (pointeur de pile initial), gardé en RAM. À la fin : CRC de toute
   l'image relue, contrôle des vecteurs (pile, reset, NMI, HardFault), puis le mot 0 en tout
   dernier. Coupure en route : mot 0 = `FFFFFFFF`, donc chargeur ST au prochain branchement.
-- Risques résiduels (impossibles à supprimer sur STM32F0) : le mot 0 s'écrit en deux demi-mots,
-  une coupure entre les deux (~50 µs) laisse un mot ni vide ni valide ; un effacement global
-  coupé laisse un contenu indéterminé.
+- Risques résiduels : le mot 0 s'écrit en deux demi-mots, une coupure entre les deux (~50 µs)
+  laisse un mot ni vide ni valide (pile 0xFFFFxxxx) : **rattrapé** depuis la vérification au
+  démarrage (7.4), qui ne touche jamais la pile et voit la CRC fausse. Reste impossible à supprimer :
+  un effacement global coupé laisse un contenu indéterminé.
 - Obligations du firmware :
   - tout le chemin de mise à jour en RAM, `Updater` construit **avant** l'effacement, aucun appel
     vers la flash ensuite (ni `memcpy`/`memset` de compiler_builtins, ni chemin de panique) ;
@@ -359,13 +360,21 @@ Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être min
 - **vérification de l'image au démarrage** (`src/early.rs`, `ps_proto::seal`) : l'image se termine
   par un sceau de 8 octets (`SEAL` + CRC32 zlib de tout ce qui précède, ajouté par
   `emu/check.sh`). Avant même l'initialisation de la RAM, `__pre_init` (assembleur, placé juste
-  après la table des vecteurs) recalcule la CRC (~55 ms à 8 MHz). Sceau absent ou CRC fausse : si le
+  après la table des vecteurs, sans jamais toucher la pile) recalcule la CRC (~100 ms à 8 MHz pour
+  13 Ko, ~260 ms pour 32 Ko, estimé au nombre de cycles ; chien de garde nourri à chaque mot).
+  Sceau absent ou CRC fausse : si le
   filet est autorisé (mêmes conditions que plus haut), il copie en RAM une routine autonome qui
   efface la page 0 puis lance `OBL_LAUNCH` → chargeur ST. Le chargeur Datel écrivant dans l'ordre,
-  tout ce chemin (vecteurs, `Reset`, `__pre_init`, routine) est en place après **10 paquets** sur
-  201 : un envoi Datel interrompu au-delà (blocage du chargeur Datel, §4) se récupère en
-  débranchant puis rebranchant la PowerSaves (le chargeur ST DFU apparaît : 0483:DF11). Une image
-  sans sceau ne doit jamais être envoyée : `psfw` la refuse ;
+  tout ce chemin (vecteurs, `bl __pre_init` en tête de `Reset`, `__pre_init`, routine) est en
+  place après **9 paquets** sur 201 : un envoi Datel interrompu au-delà (blocage du chargeur Datel,
+  §4) se récupère en débranchant puis rebranchant la PowerSaves (le chargeur ST DFU apparaît :
+  0483:DF11). **Reste un créneau sans récupération : un blocage pendant les paquets 1 à 8**
+  (~512 octets, ~4 % de l'envoi, moins d'un dixième de seconde) laisse une puce qui ne démarre ni
+  notre code ni le chargeur ST. Il n'est pas réductible davantage (table des vecteurs, `__pre_init`
+  et routine sont déjà au minimum). Une image sans sceau ne doit jamais être envoyée : `psfw` la
+  refuse. Le sceau est contrôlé en fin de fichier ; `emu/seal.py` garantit à la construction que
+  cette fin est bien celle que calcule `__pre_init` (une image mal scellée s'effacerait d'elle-même,
+  sans dégât) ;
 - **issue manuelle** : envoyer `99 01` puis rien. Le firmware efface tout, attend 5 s, abandonne
   (mot 0 vide) et recharge les option bytes : le chargeur ST DFU démarre. Ça ne demande qu'un
   firmware qui répond encore à l'USB.
@@ -384,7 +393,9 @@ l'installation du bootstrap**, avant tout autre envoi :
   lève une bus error, RM0091 §3.3.1). Désassembler le démarrage du chargeur vidé pour vérifier qu'il
   ne lit pas la flash avant d'avoir testé la protection. En niveau 1, le DFU refuse aussi l'écriture :
   récupération = `dfu-util -a 0 -s 0x08000000:unprotect:force` (efface toute la flash et repasse en
-  niveau 0, AN2606 §16 / AN3156), puis `dfu-util -a 0 -s 0x08000000:leave -D image.bin`. Hôte
+  niveau 0, AN2606 §16 / AN3156), puis `dfu-util -a 0 -s 0x08000000:leave -D
+  firmware/powersaves-fw/target/bootstrap.bin` (image **scellée** : une image brute sortie
+  d'objcopy s'effacerait au démarrage et ramènerait au DFU). Hôte
   conseillé : derrière un hub USB 2.0 (défaut connu de la V10.1 avec les contrôleurs rapides).
 
 Si l'une de ces deux vérifications échoue, on ne renvoie rien par `0x99` (chaque mise à jour
@@ -394,6 +405,23 @@ Les fonctions cartouche (SPI avec pause après `00`, bus ROM) arrivent dans le f
 par notre `0x99`. L'empty check le protège d'un transfert coupé ; une image transférée en entier
 mais au code cassé (vecteurs valides) n'est rattrapée que par le filet : le firmware n° 2 garde
 donc `ps_proto::boot` (surveillance du démarrage et filet) tel quel.
+
+### 7.5 Tests : chaque point vérifié par deux méthodes indépendantes
+
+| Quoi | Vérif 1 | Vérif 2 |
+|---|---|---|
+| Protocole | `cargo test` sur `ps-proto` | cas tirés du comportement Datel désassemblé |
+| Mise à jour | tests du planificateur | émulation (Unicorn) de la vraie routine : coupure simulée à chaque paquet, premier mot `FFFFFFFF` jusqu'à la fin |
+| Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR`, aucun `bl`/`blx` du chemin de mise à jour (en RAM) vers la flash | relecture du désassemblage de l'image finale |
+| USB | `firmware/hosttest` : les vrais `hid.rs` et `usbdev.rs` derrière un faux bus, réponses aux requêtes de contrôle comparées octet par octet à celles relevées dans l'image Datel (périphérique, configuration, HID, rapport, chaînes, GET_STATUS, requêtes HID, resets de bus et SET_CONFIGURATION ; constantes relues dans `fw.bin` quand il est donné) | émulation de l'init jusqu'à l'USB (`emu/trace_init.py`, trace des registres relue face à celle de Datel) |
+| Vérification au démarrage | tests de `ps_proto::seal` (CRC de référence zlib, chaque octet modifié détecté) ; `check.sh` : sceau, placement (`__pre_init` à 0x080000C0, chemin critique dans les 9 premiers paquets), aucun appel ni saut hors du code de démarrage, aucun accès à la pile, `Reset` de cortex-m-rt (figé en 0.7.7) limité à r0–r3, routine copiée autonome | émulation de `bootstrap.bin` : image complète intacte et retour de `__pre_init` (toutes protections) ; envoi Datel coupé après 9 à 200 paquets, octet abîmé, sceau absent, mot 0 à moitié écrit → page 0 effacée depuis la RAM puis `OBL_LAUNCH` ; niveau 2 ou chargeur inconnu → retour de `__pre_init`, rien d'effacé. Mutations faites à la main (pas rejouées par le script) : CRC ignorée, routine exécutée depuis la flash, `push` remis → détectées. Non modélisé : flash occupée (BSY jamais levé dans l'émulation) |
+| Filet | tests de `ps_proto::boot` (compteur, fenêtre, 2 resets minimum, filet autorisé) | émulation du vrai démarrage de `bootstrap.bin` (drapeaux de reset, RAM non initialisée préchargée, parité RAM) et du filet : page 0 seule effacée au 3e échec ; rien d'effacé en niveau 2, avec un chargeur inconnu, après POR/OBL |
+| Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés ; pour le firmware : aucun bloquant, 10 points corrigés, puis une 2e revue : 4 importants et 8 mineurs traités, voir l'historique git) |
+
+Répétition générale possible : renvoyer l'image Datel elle-même par `0x99` (touche la flash : go
+explicite obligatoire).
+
+**Aucun envoi tant que tout n'est pas vert, puis go explicite de Kévin juste avant.**
 
 ### 7.6 Outil d'envoi (étape 4)
 
@@ -447,20 +475,3 @@ avant) :
 5. `psfw info` : protection, parité RAM, identifiant du chargeur ;
 6. `psfw dump-system`, puis désassemblage du chargeur ST (version, comportement en niveau 1,
    §7.4) avant tout autre envoi.
-
-### 7.5 Tests : chaque point vérifié par deux méthodes indépendantes
-
-| Quoi | Vérif 1 | Vérif 2 |
-|---|---|---|
-| Protocole | `cargo test` sur `ps-proto` | cas tirés du comportement Datel désassemblé |
-| Mise à jour | tests du planificateur | émulation (Unicorn) de la vraie routine : coupure simulée à chaque paquet, premier mot `FFFFFFFF` jusqu'à la fin |
-| Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR`, aucun `bl`/`blx` du chemin de mise à jour (en RAM) vers la flash | relecture du désassemblage de l'image finale |
-| USB | `firmware/hosttest` : les vrais `hid.rs` et `usbdev.rs` derrière un faux bus, réponses aux requêtes de contrôle comparées octet par octet à celles relevées dans l'image Datel (périphérique, configuration, HID, rapport, chaînes, GET_STATUS, requêtes HID, resets de bus et SET_CONFIGURATION ; constantes relues dans `fw.bin` quand il est donné) | émulation de l'init jusqu'à l'USB (`emu/trace_init.py`, trace des registres relue face à celle de Datel) |
-| Vérification au démarrage | tests de `ps_proto::seal` (CRC de référence zlib, chaque octet modifié détecté) ; `check.sh` : sceau, placement (`__pre_init` à 0x080000C0, chemin critique dans les 10 premiers paquets), aucun appel ni saut hors du code de démarrage, routine copiée autonome | émulation de `bootstrap.bin` : image complète intacte ; envoi Datel coupé après 10 à 200 paquets, octet abîmé, sceau absent → page 0 effacée depuis la RAM puis `OBL_LAUNCH` ; niveau 2 ou chargeur inconnu → rien d'effacé ; mutations (CRC ignorée, routine exécutée depuis la flash) détectées |
-| Filet | tests de `ps_proto::boot` (compteur, fenêtre, 2 resets minimum, filet autorisé) | émulation du vrai démarrage de `bootstrap.bin` (drapeaux de reset, RAM non initialisée préchargée, parité RAM) et du filet : page 0 seule effacée au 3e échec ; rien d'effacé en niveau 2, avec un chargeur inconnu, après POR/OBL |
-| Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés ; pour le firmware : aucun bloquant, 10 points corrigés, puis une 2e revue : 4 importants et 8 mineurs traités, voir l'historique git) |
-
-Répétition générale possible : renvoyer l'image Datel elle-même par `0x99` (touche la flash : go
-explicite obligatoire).
-
-**Aucun envoi tant que tout n'est pas vert, puis go explicite de Kévin juste avant.**

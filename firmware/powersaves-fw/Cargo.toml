@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 ps-proto = { path = "../../crates/ps-proto" }
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
-cortex-m-rt = "0.7.5"
+cortex-m-rt = "=0.7.7"  # __pre_init (early.rs) dépend de son Reset
 stm32-usbd = "0.8.0"
 usb-device = "=0.3.3"  # même version que ../hosttest (descripteurs testés)
 

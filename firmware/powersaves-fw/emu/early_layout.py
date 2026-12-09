@@ -20,8 +20,11 @@ chk(f"__pre_init {pre:#x} juste après les vecteurs", pre == 0x080000C0)
 chk(f"routine du filet {n0:#x}–{n1:#x} après __pre_init, alignée", pre < n0 < n1 and n0 % 4 == 0 and n1 % 4 == 0)
 vec_rst = struct.unpack_from('<I', d, 4)[0]
 chk(f"vecteur reset {vec_rst:#x} = Reset de cortex-m-rt {rst:#x}", vec_rst == rst | 1)
-# Reset de cortex-m-rt : environ 0x3C octets avec ses littéraux.
-crit = max(n1, rst + 0x40)
+# Sur une image coupée, seule la 1re instruction de Reset (bl __pre_init, 4 octets) sert : la suite
+# et ses littéraux ne s'exécutent qu'au retour, image saine.
+first = struct.unpack_from('<H', d, rst - 0x08000000)[0]
+chk("Reset commence par bl (BL Thumb-2, 1er demi-mot 0xF000–0xF7FF)", 0xF000 <= first <= 0xF7FF)
+crit = max(n1, rst + 4)
 pk = -(-(crit - 0x08000000) // 64)
-chk(f"chemin critique (vecteurs, Reset, __pre_init, filet) dans les {pk} premiers paquets, page 0", crit <= 0x08000400)
+chk(f"chemin critique (vecteurs, bl de Reset, __pre_init, filet) dans les {pk} premiers paquets (≤ 9)", pk <= 9)
 sys.exit(0 if ok else 1)

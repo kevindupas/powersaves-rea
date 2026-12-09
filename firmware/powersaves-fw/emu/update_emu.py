@@ -46,7 +46,7 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
     st = dict(locked=True, keyseq=0, cr=0x80, ar=0, ep_ctr=False, stat_rx=2, dtog=0,
               pkt=0, obl=False, detached=False, errors=[], fix=None, prog=[], erased_all=0,
               erased_pages=[], dppu=True, sysreset=False,
-              state_reads=0, state_written=False, clock=False, strt_pcs=[])
+              state_reads=0, state_written=False, clock=False, strt_pcs=[], returned=False)
     flash = bytearray(img)
 
     def load_packet():
@@ -181,7 +181,11 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
     def raise_stop():
         uc.emu_stop()
 
+    reset_vec = struct.unpack_from('<I', fw, 4)[0] & ~1
     def on_code(uc, addr, size, ud):
+        # Retour de __pre_init : instruction qui suit le bl en tête de Reset.
+        if addr == reset_vec + 4:
+            st['returned'] = True
         if st['fix'] is not None:
             off, b = st['fix']
             uc.mem_write(FLASH + off, b)
@@ -288,7 +292,9 @@ if __name__ == '__main__':
     def boot(flags, words, obr=OBR_DEFAULT):
         return run(payload, [], max_insn=6_000_000, csr_flags=flags, uninit=(sa, words), obr=obr, stop_at_clock=True)
     s = boot(IWDG, [MAGIC, 2])
-    allok &= check("démarrage : IWDG, compteur 2 -> 3e échec, page 0 effacée", not s['errors'] and erased(s), detail=s['errors'][:3])
+    # Effacement par ram::net (USB débranché, STRT depuis .data), pas par __pre_init.
+    allok &= check("démarrage : IWDG, compteur 2 -> 3e échec, page 0 effacée par ram::net",
+                   not s['errors'] and erased(s) and s['detached'] and s['returned'], detail=s['errors'][:3])
     s = boot(IWDG, [MAGIC, 1])
     allok &= check("démarrage : IWDG, compteur 1 -> 2, rien d'effacé", not s['errors'] and kept(s), detail=s['errors'][:3])
     s = boot(IWDG, [0, 2])
@@ -312,9 +318,10 @@ if __name__ == '__main__':
         return run(img, [], max_insn=3_000_000, stop_at_clock=True, **kw)
     ram_erase = lambda s: s['strt_pcs'] and all(pc >= 0x20000000 for pc in s['strt_pcs'])
     s = early(sealed)
-    allok &= check("démarrage : image scellée complète, rien d'effacé", not s['errors'] and kept(s) and not s['strt_pcs'],
+    allok &= check("démarrage : image scellée complète, retour de __pre_init, rien d'effacé",
+                   not s['errors'] and kept(s) and not s['strt_pcs'] and s['returned'],
                    detail=(s['errors'][:3], s['erased_pages']))
-    for k in sorted({10, 11, 16, 17, 50, 100, n_pk // 2, n_pk - 1}):
+    for k in sorted({9, 10, 11, 16, 17, 50, 100, n_pk // 2, n_pk - 1}):
         part = sealed[:k * 64].ljust(len(sealed), b'\xff')
         s = early(part)
         allok &= check(f"envoi Datel coupé après {k}/{n_pk} paquets : page 0 effacée depuis la RAM, OBL_LAUNCH",
@@ -330,7 +337,20 @@ if __name__ == '__main__':
     allok &= check("démarrage : image sans sceau, page 0 effacée", not s['errors'] and erased(s) and ram_erase(s))
     part = sealed[:50 * 64].ljust(len(sealed), b'\xff')
     s = early(part, obr=OBR_DEFAULT | 0b110)
-    allok &= check("démarrage : image coupée en niveau 2, rien d'effacé", not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])
+    allok &= check("démarrage : image coupée en niveau 2, retour de __pre_init, rien d'effacé",
+                   s['returned'] and not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])
     s = early(part, bl_id=0xA0)
-    allok &= check("démarrage : image coupée, chargeur inconnu, rien d'effacé", not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])
+    allok &= check("démarrage : image coupée, chargeur inconnu, retour de __pre_init, rien d'effacé",
+                   s['returned'] and not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])
+    # Mot 0 (pile initiale) à moitié écrit par notre 99 (demi-mot haut encore à FFFF) : pile
+    # invalide au reset ; __pre_init ne touche pas la pile, la CRC rattrape.
+    half = bytearray(sealed)
+    half[2:4] = b'\xff\xff'
+    s = early(bytes(half))
+    allok &= check("démarrage : mot 0 à moitié écrit (pile 0xFFFFxxxx), page 0 effacée depuis la RAM",
+                   not s['errors'] and erased(s) and ram_erase(s), detail=(s['errors'][:3], s['erased_pages']))
+    # Image complète intacte : jamais d'effacement, quelle que soit la protection.
+    for obr in (0b000, 0b010, 0b110, 0b010 & ~(1 << 14)):
+        s = early(sealed, obr=obr | (1 << 14))
+        allok &= check(f"démarrage : image complète, OBR {obr:#x}, rien d'effacé", s['returned'] and not s['strt_pcs'])
     print("TOUT VERT" if allok else "DES ÉCHECS")

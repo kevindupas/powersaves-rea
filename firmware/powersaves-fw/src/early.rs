@@ -14,6 +14,12 @@
 //!
 //! La routine copiée en RAM n'appelle rien et ne lit pas la flash hors du mot 0 : effacer la page 0
 //! pendant qu'on exécute depuis la flash bloquerait le bus puis exécuterait des `FF`.
+//!
+//! **Aucun accès à la pile** (ni `push` ni `pop`) : le mot 0 (pile initiale) peut être à moitié
+//! écrit (coupure entre ses deux demi-mots, notre `99` l'écrivant en dernier : 0xFFFFxxxx). La CRC le
+//! détecte et le filet rattrape ce cas, à condition de ne jamais toucher la pile. Retour par `r12`.
+//! r4–r7 sont modifiés sans être sauvés : le `Reset` de cortex-m-rt (version figée, `=0.7.7`) ne
+//! les utilise pas après `bl __pre_init` (contrôlé par `emu/check.sh`).
 
 core::arch::global_asm!(
     r#"
@@ -22,7 +28,7 @@ core::arch::global_asm!(
     .type __pre_init, %function
     .thumb_func
 __pre_init:
-    push {{r4, r5, r6, r7, lr}}
+    mov r12, lr
     @ r0 = fin de l'image (adresse du sceau)
     ldr r0, =__sidata
     ldr r1, =__edata
@@ -67,7 +73,7 @@ __pre_init:
     ldr r1, [r0, #4]
     cmp r1, r2
     bne 9f
-8:  pop {{r4, r5, r6, r7, pc}}
+8:  bx r12
 
     @ Image incomplète ou abîmée.
 9:  ldr r1, =0x4002201C
@@ -169,5 +175,6 @@ __ps_net_start:
     .balign 4
     .global __ps_net_end
 __ps_net_end:
+    .text
 "#
 );

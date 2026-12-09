@@ -62,11 +62,23 @@ addr() { echo "$NM" | awk -v s="$1" '$3==s {print "0x"$1}'; }
 PRE=$(addr __pre_init); NET0=$(addr __ps_net_start); NET1=$(addr __ps_net_end); RST=$(addr Reset)
 "$PY" -I emu/early_layout.py "$OUT/bootstrap.bin" "$PRE" "$NET0" "$NET1" "$RST"
 "$BIN/llvm-objdump" -d --no-show-raw-insn --start-address="$PRE" --stop-address="$NET1" target/thumbv6m-none-eabi/release/powersaves-fw > "$OUT/early.s"
-bad=$(grep -E '\s(bl|bx)\s|\sblx\s+0x' "$OUT/early.s" || true)
+# Seul retour permis : bx r12 (lr sauvé dans r12, sans pile).
+bad=$(grep -E '\sbl\s|\sblx\s+0x|\sbx\s+(r[0-9]$|r[0-9]\s|r1[0134]|lr|sp|pc)' "$OUT/early.s" || true)
+[ "$(grep -cE '\sbx\s+r12' "$OUT/early.s")" = 1 ] || bad="$bad (bx r12 attendu une fois)"
 [ -z "$bad" ] || { echo "ÉCHEC appel depuis __pre_init : $bad"; exit 1; }
 far=$(grep -oE '\sb[a-z]*\s+0x[0-9a-f]+' "$OUT/early.s" | awk '{print $2}' | while read -r a; do [ $((a)) -ge $((PRE)) ] && [ $((a)) -lt $((NET1)) ] || echo "$a"; done || true)
 [ -z "$far" ] || { echo "ÉCHEC saut hors de __pre_init : $far"; exit 1; }
 echo "OK    __pre_init : aucun appel, tous les sauts restent dans le code de démarrage"
+# Pile jamais touchée (le mot 0 = pile initiale peut être à moitié écrit).
+st=$(grep -E '\s(push|pop)\s|\bsp\b' "$OUT/early.s" || true)
+[ -z "$st" ] || { echo "ÉCHEC __pre_init touche la pile : $st"; exit 1; }
+echo "OK    __pre_init : aucun accès à la pile"
+# r4–r7 modifiés sans être sauvés : le Reset de cortex-m-rt ne doit pas s'en servir.
+"$BIN/llvm-objdump" -d --no-show-raw-insn --start-address="$RST" --stop-address=$((RST + 0x3C)) target/thumbv6m-none-eabi/release/powersaves-fw > "$OUT/reset.s"
+grep -q 'bl.*<__stext>\|bl.*<__pre_init>' "$OUT/reset.s" || { echo "ÉCHEC Reset n'appelle pas __pre_init"; exit 1; }
+hi=$(grep -E '^\s+[0-9a-f]+:\s+[a-z]' "$OUT/reset.s" | grep -E '\br[4-7]\b|\bsp\b' || true)
+[ -z "$hi" ] || { echo "ÉCHEC Reset utilise r4–r7 ou la pile : $hi"; exit 1; }
+echo "OK    Reset de cortex-m-rt : r0–r3 seulement"
 # La routine exécutée en RAM ne doit lire aucun littéral hors du bloc copié.
 "$BIN/llvm-objdump" -d --no-show-raw-insn --start-address="$NET0" --stop-address="$NET1" target/thumbv6m-none-eabi/release/powersaves-fw > "$OUT/net0.s"
 lits=$(grep -oE '@ 0x[0-9a-f]+' "$OUT/net0.s" | awk '{print $2}' | while read -r a; do [ $((a)) -ge $((NET0)) ] && [ $((a)) -lt $((NET1)) ] || echo "$a"; done || true)

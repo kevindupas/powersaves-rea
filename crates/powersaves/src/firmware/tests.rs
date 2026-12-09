@@ -247,6 +247,8 @@ fn ps(d: &Rc<RefCell<Device>>) -> PowerSaves<Handle> {
 
 /// Image plausible et scellée de `len` octets (sceau compris) : vecteurs valides, contenu varié.
 fn image_bytes(len: usize) -> Vec<u8> {
+    // Au-delà de 32 Ko : image trop grande exprès, le sceau n'a plus d'importance.
+    assert!(len % 4 == 0 || len > 32 * 1024, "longueur {len} : le sceau serait suivi de FF");
     let n = len.saturating_sub(ps_proto::seal::LEN) & !3;
     let mut v: Vec<u8> = (0..n).map(|i| (i * 31 + 7) as u8).collect();
     let words = [0x2000_1800u32, 0x0800_00C1, 0x0800_00C3, 0x0800_00C5];
