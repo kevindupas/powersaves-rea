@@ -32,8 +32,8 @@ pub struct Hid<'a, B: UsbBus> {
     protocol: u8,
     rx: Option<Report>,
     in_busy: bool,
-    /// Un reset de bus a été reçu (l'hôte est là).
-    pub bus_reset_seen: bool,
+    /// Resets de bus reçus depuis le démarrage.
+    pub bus_resets: u32,
 }
 
 impl<'a, B: UsbBus> Hid<'a, B> {
@@ -46,7 +46,7 @@ impl<'a, B: UsbBus> Hid<'a, B> {
         let ep_out = alloc
             .alloc(Some(EndpointAddress::from_parts(1, UsbDirection::Out)), EndpointType::Interrupt, 64, 1)
             .expect("EP 0x01");
-        Self { iface, ep_in, ep_out, idle: 0, protocol: 1, rx: None, in_busy: false, bus_reset_seen: false }
+        Self { iface, ep_in, ep_out, idle: 0, protocol: 1, rx: None, in_busy: false, bus_resets: 0 }
     }
 
     /// Rapport OUT reçu, s'il y en a un.
@@ -83,7 +83,7 @@ impl<B: UsbBus> UsbClass<B> for Hid<'_, B> {
     fn reset(&mut self) {
         self.rx = None;
         self.in_busy = false;
-        self.bus_reset_seen = true;
+        self.bus_resets = self.bus_resets.saturating_add(1);
     }
 
     fn endpoint_out(&mut self, addr: EndpointAddress) {

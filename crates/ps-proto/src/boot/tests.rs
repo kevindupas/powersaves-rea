@@ -85,18 +85,18 @@ fn filet_autorise() {
 #[test]
 fn surveillance_ok() {
     let mut w = Watch::new();
-    assert_eq!(w.step(0, false, false), None);
-    assert_eq!(w.step(500, true, false), None);
-    assert_eq!(w.step(800, true, true), Some(Outcome::Ok));
+    assert_eq!(w.step(0, 0, false), None);
+    assert_eq!(w.step(500, 1, false), None);
+    assert_eq!(w.step(800, 2, true), Some(Outcome::Ok));
     assert!(w.done());
-    assert_eq!(w.step(20_000, true, false), None);
+    assert_eq!(w.step(20_000, 5, false), None);
 }
 
 #[test]
 fn sans_hote_on_attend_toujours() {
     let mut w = Watch::new();
     for t in (0..10_000_000).step_by(1000) {
-        assert_eq!(w.step(t, false, false), None);
+        assert_eq!(w.step(t, 0, false), None);
     }
     assert!(!w.done());
 }
@@ -104,31 +104,51 @@ fn sans_hote_on_attend_toujours() {
 #[test]
 fn fenetre_depuis_le_premier_reset() {
     let mut w = Watch::new();
-    assert_eq!(w.step(30_000, false, false), None);
-    assert_eq!(w.step(30_001, true, false), None);
-    assert_eq!(w.step(40_000, true, false), None);
-    assert_eq!(w.step(40_001, true, false), Some(Outcome::Failed));
-    assert_eq!(w.step(50_000, true, true), None);
+    assert_eq!(w.step(30_000, 0, false), None);
+    assert_eq!(w.step(30_001, 1, false), None);
+    assert_eq!(w.step(35_000, 2, false), None);
+    assert_eq!(w.step(40_000, 3, false), None);
+    assert_eq!(w.step(40_001, 3, false), Some(Outcome::Failed));
+    assert_eq!(w.step(50_000, 3, true), None);
 }
 
 #[test]
 fn fenetre_et_debordement_du_temps() {
     let mut w = Watch::new();
     let t0 = u32::MAX - 100;
-    assert_eq!(w.step(t0, true, false), None);
-    assert_eq!(w.step(t0.wrapping_add(9_999), true, false), None);
-    assert_eq!(w.step(t0.wrapping_add(10_000), true, false), Some(Outcome::Failed));
+    assert_eq!(w.step(t0, 1, false), None);
+    assert_eq!(w.step(t0.wrapping_add(9_999), 2, false), None);
+    assert_eq!(w.step(t0.wrapping_add(10_000), 2, false), Some(Outcome::Failed));
 }
 
 #[test]
 fn configure_au_dernier_moment() {
     let mut w = Watch::new();
-    w.step(0, true, false);
-    assert_eq!(w.step(10_000, true, true), Some(Outcome::Ok));
+    w.step(0, 1, false);
+    assert_eq!(w.step(10_000, 2, true), Some(Outcome::Ok));
 }
 
 #[test]
 fn faute() {
     assert!(fault_counts(false));
     assert!(!fault_counts(true));
+}
+
+#[test]
+fn un_seul_reset_jamais_d_echec() {
+    // Hôte qui refuse l'appareil (USBGuard, VM) ou le met en veille : un reset puis plus rien.
+    let mut w = Watch::new();
+    for t in (0..10_000_000).step_by(1000) {
+        assert_eq!(w.step(t, 1, false), None);
+    }
+    assert!(!w.done());
+}
+
+#[test]
+fn second_reset_tardif() {
+    // Le second reset arrive après l'échéance : échec dès qu'il est vu.
+    let mut w = Watch::new();
+    assert_eq!(w.step(0, 1, false), None);
+    assert_eq!(w.step(60_000, 1, false), None);
+    assert_eq!(w.step(60_001, 2, false), Some(Outcome::Failed));
 }

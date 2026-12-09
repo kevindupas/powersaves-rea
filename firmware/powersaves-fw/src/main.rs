@@ -74,7 +74,7 @@ fn hex(n: u8) -> u8 {
 
 /// Taille de mise à jour utilisée par la variante d'émulation `emu-update`.
 #[cfg(feature = "emu-update")]
-const EMU_KB: u8 = 12;
+const EMU_KB: u8 = 16;
 
 /// `08` / `09` : débranche (pull-up D+ coupé) puis redémarre, comme Datel.
 fn reboot() -> ! {
@@ -122,7 +122,7 @@ fn main() -> ! {
 
         if !watch.done() {
             let now = boot::MS.load(Ordering::Relaxed);
-            match watch.step(now, hid.bus_reset_seen, dev.state() == UsbDeviceState::Configured) {
+            match watch.step(now, hid.bus_resets, dev.state() == UsbDeviceState::Configured) {
                 Some(Outcome::Ok) => boot::ok(),
                 Some(Outcome::Failed) => boot::fail_restart(),
                 None => {}

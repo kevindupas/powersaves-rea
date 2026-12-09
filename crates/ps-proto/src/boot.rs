@@ -4,8 +4,8 @@
 //! horloge) et applique les décisions prises ici.
 //!
 //! Démarrage raté : reset du chien de garde, faute (HardFault, panique, NMI) avant que l'USB soit
-//! configuré, horloge HSI48 absente, ou « reset de bus USB reçu mais pas configuré » 10 s après ce
-//! premier reset. Au 3e échec d'affilée, on efface la page 0 et on recharge les option bytes : le
+//! configuré, horloge HSI48 absente, ou « l'hôte a réessayé (au moins 2 resets de bus USB) sans
+//! jamais configurer » 10 s après le premier reset. Au 3e échec d'affilée, on efface la page 0 et on recharge les option bytes : le
 //! chargeur ST (DFU USB) prend la main. Le compteur vit dans une RAM non initialisée : il survit
 //! aux resets, pas à la coupure.
 
@@ -14,6 +14,10 @@ mod tests;
 
 /// Délai entre le premier reset de bus USB et la configuration attendue.
 pub const WINDOW_MS: u32 = 10_000;
+/// Resets de bus avant de conclure à un échec : un hôte qui n'aime pas nos descripteurs réessaie ;
+/// un hôte qui refuse l'appareil par politique (USBGuard, VM, KVM) ou qui le met en veille n'en
+/// fait qu'un. Ce dernier cas ne doit jamais déclencher le filet sur un firmware sain.
+pub const MIN_RESETS: u32 = 2;
 /// Échecs d'affilée avant le filet.
 pub const MAX_FAILURES: u32 = 3;
 /// Marque du compteur en RAM non initialisée (« PSFW »).
@@ -53,7 +57,8 @@ pub fn ram_parity_on(obr: u32) -> bool {
 /// Compteur de départ. Remis à zéro après une coupure (POR), un rechargement des option bytes
 /// (sortie de mise à jour ou du filet) ou si la parité RAM est active : dans ce cas la RAM non
 /// initialisée n'est jamais lue (une lecture pourrait lever une erreur de parité), et le
-/// compteur ne dépasse pas 1 : le filet automatique est alors hors service.
+/// compteur ne dépasse pas 2 (reset du chien de garde puis un échec dans la même session) : le
+/// filet automatique est alors hors service.
 /// `read` n'est appelé que si la valeur mémorisée compte.
 #[inline(always)]
 pub fn start_count(flags: u32, parity_on: bool, read: impl FnOnce() -> Option<u32>) -> u32 {
@@ -90,12 +95,12 @@ pub fn net_allowed(obr: u32, bootloader_id: u8) -> bool {
 pub enum Outcome {
     /// USB configuré : le firmware marche.
     Ok,
-    /// Reset de bus reçu mais pas de configuration 10 s plus tard.
+    /// Au moins [`MIN_RESETS`] resets de bus, et pas de configuration 10 s après le premier.
     Failed,
 }
 
-/// Surveillance du démarrage : fenêtre comptée à partir du premier reset de bus USB. Sans
-/// reset (pas d'hôte), on attend indéfiniment.
+/// Surveillance du démarrage : fenêtre comptée à partir du premier reset de bus USB. Sans reset
+/// (pas d'hôte) ou avec un seul (hôte qui refuse l'appareil), on attend indéfiniment.
 #[derive(Debug, Default)]
 pub struct Watch {
     reset_at: Option<u32>,
@@ -113,7 +118,8 @@ impl Watch {
     }
 
     /// À appeler à chaque tour de boucle. Rend un résultat une seule fois.
-    pub fn step(&mut self, now_ms: u32, bus_reset_seen: bool, configured: bool) -> Option<Outcome> {
+    /// `bus_resets` : nombre de resets de bus reçus depuis le démarrage.
+    pub fn step(&mut self, now_ms: u32, bus_resets: u32, configured: bool) -> Option<Outcome> {
         if self.done {
             return None;
         }
@@ -121,11 +127,11 @@ impl Watch {
             self.done = true;
             return Some(Outcome::Ok);
         }
-        if bus_reset_seen && self.reset_at.is_none() {
+        if bus_resets > 0 && self.reset_at.is_none() {
             self.reset_at = Some(now_ms);
         }
         match self.reset_at {
-            Some(t) if now_ms.wrapping_sub(t) >= WINDOW_MS => {
+            Some(t) if bus_resets >= MIN_RESETS && now_ms.wrapping_sub(t) >= WINDOW_MS => {
                 self.done = true;
                 Some(Outcome::Failed)
             }
