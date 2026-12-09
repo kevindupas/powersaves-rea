@@ -245,13 +245,17 @@ fn ps(d: &Rc<RefCell<Device>>) -> PowerSaves<Handle> {
     PowerSaves::with_transport(Handle(d.clone()))
 }
 
-/// Image plausible de `len` octets : vecteurs valides, contenu varié.
+/// Image plausible et scellée de `len` octets (sceau compris) : vecteurs valides, contenu varié.
 fn image_bytes(len: usize) -> Vec<u8> {
-    let mut v: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+    let n = len.saturating_sub(ps_proto::seal::LEN) & !3;
+    let mut v: Vec<u8> = (0..n).map(|i| (i * 31 + 7) as u8).collect();
     let words = [0x2000_1800u32, 0x0800_00C1, 0x0800_00C3, 0x0800_00C5];
     for (i, w) in words.iter().enumerate() {
         v[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
     }
+    let t = ps_proto::seal::trailer(&v);
+    v.extend_from_slice(&t);
+    v.resize(len.max(v.len()), 0xFF);
     v
 }
 
@@ -613,4 +617,20 @@ fn vecteurs_dans_le_fichier_pas_dans_le_remplissage() {
     assert!(Image::parse(&b).is_err());
     b[4..8].copy_from_slice(&0x0800_0201u32.to_le_bytes());
     assert!(Image::parse(&b).is_ok());
+}
+
+#[test]
+fn image_sans_sceau_refusee() {
+    let mut raw = image_bytes(4096);
+    assert!(Image::parse(&raw).unwrap().sealed());
+    raw[2000] ^= 1;
+    let img = Image::parse(&raw).unwrap();
+    assert!(!img.sealed());
+    for kind in [Kind::Datel, Kind::Ours] {
+        let d = Device::new(kind);
+        let mut p = ps(&d);
+        let shown = p.firmware().unwrap();
+        assert!(matches!(flash(&mut p, &img, confirm(&img), &shown, |_, _| {}), Err(Error::NotSealed)));
+        assert!(no_99(&d));
+    }
 }

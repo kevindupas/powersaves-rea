@@ -46,7 +46,7 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
     st = dict(locked=True, keyseq=0, cr=0x80, ar=0, ep_ctr=False, stat_rx=2, dtog=0,
               pkt=0, obl=False, detached=False, errors=[], fix=None, prog=[], erased_all=0,
               erased_pages=[], dppu=True, sysreset=False,
-              state_reads=0, state_written=False, clock=False)
+              state_reads=0, state_written=False, clock=False, strt_pcs=[])
     flash = bytearray(img)
 
     def load_packet():
@@ -120,6 +120,7 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0x
             if val & 0x80:
                 st['locked'] = True
             if val & 0x40:  # STRT
+                st['strt_pcs'].append(pc)
                 if val & 0x4:
                     flash[:] = b'\xff' * FSIZE
                     st['erased_all'] += 1
@@ -285,7 +286,7 @@ if __name__ == '__main__':
     erased = lambda s: s['obl'] and s['erased_pages'] == [0] and s['flash'][:PAGE] == b'\xff' * PAGE
     kept = lambda s: s['clock'] and not s['erased_pages'] and not s['erased_all'] and s['flash'][:len(payload)] == payload
     def boot(flags, words, obr=OBR_DEFAULT):
-        return run(payload, [], max_insn=2_000_000, csr_flags=flags, uninit=(sa, words), obr=obr, stop_at_clock=True)
+        return run(payload, [], max_insn=6_000_000, csr_flags=flags, uninit=(sa, words), obr=obr, stop_at_clock=True)
     s = boot(IWDG, [MAGIC, 2])
     allok &= check("démarrage : IWDG, compteur 2 -> 3e échec, page 0 effacée", not s['errors'] and erased(s), detail=s['errors'][:3])
     s = boot(IWDG, [MAGIC, 1])
@@ -302,4 +303,34 @@ if __name__ == '__main__':
     s = boot(IWDG, [MAGIC, 2], obr=OBR_DEFAULT | 0b110)
     allok &= check("démarrage : 3e échec en niveau 2, rien d'effacé, reset système",
                    not s['errors'] and s['sysreset'] and not s['erased_pages'])
+    # Vérification au démarrage (early.rs) : envoi par le chargeur Datel interrompu. Datel écrit
+    # dans l'ordre : les k premiers paquets sont en place, le reste est vide (FF).
+    sealed = payload
+    plen = len(sealed)
+    n_pk = -(-plen // 64)
+    def early(img, **kw):
+        return run(img, [], max_insn=3_000_000, stop_at_clock=True, **kw)
+    ram_erase = lambda s: s['strt_pcs'] and all(pc >= 0x20000000 for pc in s['strt_pcs'])
+    s = early(sealed)
+    allok &= check("démarrage : image scellée complète, rien d'effacé", not s['errors'] and kept(s) and not s['strt_pcs'],
+                   detail=(s['errors'][:3], s['erased_pages']))
+    for k in sorted({10, 11, 16, 17, 50, 100, n_pk // 2, n_pk - 1}):
+        part = sealed[:k * 64].ljust(len(sealed), b'\xff')
+        s = early(part)
+        allok &= check(f"envoi Datel coupé après {k}/{n_pk} paquets : page 0 effacée depuis la RAM, OBL_LAUNCH",
+                       not s['errors'] and erased(s) and ram_erase(s) and not s['erased_all'],
+                       detail=(s['errors'][:3], s['erased_pages'], [hex(x) for x in s['strt_pcs']]))
+    for off in (0x400, plen // 2, plen - 9):
+        bad = bytearray(sealed)
+        bad[off] ^= 0x01
+        s = early(bytes(bad))
+        allok &= check(f"démarrage : octet {off:#x} abîmé, page 0 effacée", not s['errors'] and erased(s) and ram_erase(s),
+                       detail=(s['errors'][:3], s['erased_pages']))
+    s = early(sealed[:-8])
+    allok &= check("démarrage : image sans sceau, page 0 effacée", not s['errors'] and erased(s) and ram_erase(s))
+    part = sealed[:50 * 64].ljust(len(sealed), b'\xff')
+    s = early(part, obr=OBR_DEFAULT | 0b110)
+    allok &= check("démarrage : image coupée en niveau 2, rien d'effacé", not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])
+    s = early(part, bl_id=0xA0)
+    allok &= check("démarrage : image coupée, chargeur inconnu, rien d'effacé", not s['erased_pages'] and not s['erased_all'] and not s['strt_pcs'])
     print("TOUT VERT" if allok else "DES ÉCHECS")

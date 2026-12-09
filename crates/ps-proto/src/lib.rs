@@ -11,6 +11,7 @@
 pub mod boot;
 pub mod engine;
 pub mod report;
+pub mod seal;
 pub mod update;
 
 /// Taille d'un rapport HID (entrée comme sortie), sans identifiant de rapport.

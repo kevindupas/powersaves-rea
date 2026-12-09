@@ -8,6 +8,7 @@
 
 mod board;
 mod boot;
+mod early;
 mod hid;
 mod init;
 mod ram;

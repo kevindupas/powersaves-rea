@@ -114,6 +114,16 @@ fn check(path: &str) -> R<Image> {
     println!("  {} octets, N = {} Ko ({} paquets de 64 octets)", img.raw_len(), img.kb(), img.bytes().len() / 64);
     println!("  SHA-256 : {}", img.sha256_hex());
     println!("  vecteurs : OK");
+    println!(
+        "  sceau : {}",
+        if img.sealed() {
+            "OK"
+        } else if img.is_datel_v155() {
+            "aucun (firmware Datel v1.55, normal)"
+        } else {
+            "ABSENT OU FAUX : envoi refusé (prendre l'image produite par emu/check.sh)"
+        }
+    );
     Ok(img)
 }
 

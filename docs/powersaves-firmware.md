@@ -356,6 +356,16 @@ Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être min
   - parité RAM active (option byte `RAM_PARITY_CHECK` à 0) : la RAM non initialisée n'est jamais
     lue (une erreur de parité lève une NMI), le compteur ne dépasse pas 2 et le filet automatique
     est hors service. À lire par `0xE0` dès que le bootstrap tourne.
+- **vérification de l'image au démarrage** (`src/early.rs`, `ps_proto::seal`) : l'image se termine
+  par un sceau de 8 octets (`SEAL` + CRC32 zlib de tout ce qui précède, ajouté par
+  `emu/check.sh`). Avant même l'initialisation de la RAM, `__pre_init` (assembleur, placé juste
+  après la table des vecteurs) recalcule la CRC (~55 ms à 8 MHz). Sceau absent ou CRC fausse : si le
+  filet est autorisé (mêmes conditions que plus haut), il copie en RAM une routine autonome qui
+  efface la page 0 puis lance `OBL_LAUNCH` → chargeur ST. Le chargeur Datel écrivant dans l'ordre,
+  tout ce chemin (vecteurs, `Reset`, `__pre_init`, routine) est en place après **10 paquets** sur
+  201 : un envoi Datel interrompu au-delà (blocage du chargeur Datel, §4) se récupère en
+  débranchant puis rebranchant la PowerSaves (le chargeur ST DFU apparaît : 0483:DF11). Une image
+  sans sceau ne doit jamais être envoyée : `psfw` la refuse ;
 - **issue manuelle** : envoyer `99 01` puis rien. Le firmware efface tout, attend 5 s, abandonne
   (mot 0 vide) et recharge les option bytes : le chargeur ST DFU démarre. Ça ne demande qu'un
   firmware qui répond encore à l'USB.
@@ -392,7 +402,7 @@ chemin d'envoi, limité à `TEST`, `0xE0` et `99`), et outil `cargo run --exampl
 
 | Commande | Effet |
 |---|---|
-| `psfw check <image>` | contrôle l'image (≤ 32 Ko, vecteurs, SHA-256), **n'ouvre pas la PowerSaves** |
+| `psfw check <image>` | contrôle l'image (≤ 32 Ko, vecteurs, sceau, SHA-256), **n'ouvre pas la PowerSaves** |
 | `psfw info` | `TEST` puis `0xE0` : firmware Datel ou open source, protection, parité RAM, chargeur ST, compteur d'échecs, UID |
 | `psfw dump-system` | mémoire système (chargeur ST + option bytes) vers `backups/powersaves/` (open source seulement) |
 | `psfw dump-flash` | flash entière vers `backups/powersaves/` (open source seulement) |
@@ -401,7 +411,7 @@ chemin d'envoi, limité à `TEST`, `0xE0` et `99`), et outil `cargo run --exampl
 `flash`, dans l'ordre :
 1. image contrôlée (mêmes contrôles de vecteurs que le firmware, `ps_proto::update::check_vectors`,
    vecteurs dans le fichier lui-même), complétée en `FF` jusqu'à N × 1024 ; son SHA-256 doit
-   valoir `--sha` ;
+   valoir `--sha` ; sceau valide exigé (sauf image Datel v1.55) ;
 2. demande de retirer la cartouche, de fermer tout autre programme et de rebrancher la PowerSaves
    (état du firmware Datel remis à zéro), puis **ouverture exclusive** ;
 3. `TEST` → « App », sinon rien ne part ; identification par `0xE0` (pas de réponse = Datel,
@@ -430,7 +440,8 @@ renvoi de l'image Datel (avec `PS_DATEL_FW`).
 **Déroulé prévu du premier envoi** (chaque étape qui touche la flash : go explicite de Kévin juste
 avant) :
 1. `psfw info` : doit dire « Datel » ;
-2. `emu/check.sh <fw.bin>` tout vert, puis `psfw check bootstrap.bin` (noter le SHA-256) ;
+2. `emu/check.sh <fw.bin>` tout vert (image scellée dans `firmware/powersaves-fw/target/bootstrap.bin`),
+   puis `psfw check` dessus : sceau OK, noter le SHA-256 ;
 3. Mac sur secteur, PowerSaves branchée en direct, cartouche retirée, rien d'autre qui l'utilise ;
 4. **go de Kévin**, puis `psfw flash bootstrap.bin --sha <sha> --retour-datel <fw.bin>` ;
 5. `psfw info` : protection, parité RAM, identifiant du chargeur ;
@@ -445,6 +456,7 @@ avant) :
 | Mise à jour | tests du planificateur | émulation (Unicorn) de la vraie routine : coupure simulée à chaque paquet, premier mot `FFFFFFFF` jusqu'à la fin |
 | Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR`, aucun `bl`/`blx` du chemin de mise à jour (en RAM) vers la flash | relecture du désassemblage de l'image finale |
 | USB | `firmware/hosttest` : les vrais `hid.rs` et `usbdev.rs` derrière un faux bus, réponses aux requêtes de contrôle comparées octet par octet à celles relevées dans l'image Datel (périphérique, configuration, HID, rapport, chaînes, GET_STATUS, requêtes HID, resets de bus et SET_CONFIGURATION ; constantes relues dans `fw.bin` quand il est donné) | émulation de l'init jusqu'à l'USB (`emu/trace_init.py`, trace des registres relue face à celle de Datel) |
+| Vérification au démarrage | tests de `ps_proto::seal` (CRC de référence zlib, chaque octet modifié détecté) ; `check.sh` : sceau, placement (`__pre_init` à 0x080000C0, chemin critique dans les 10 premiers paquets), aucun appel ni saut hors du code de démarrage, routine copiée autonome | émulation de `bootstrap.bin` : image complète intacte ; envoi Datel coupé après 10 à 200 paquets, octet abîmé, sceau absent → page 0 effacée depuis la RAM puis `OBL_LAUNCH` ; niveau 2 ou chargeur inconnu → rien d'effacé ; mutations (CRC ignorée, routine exécutée depuis la flash) détectées |
 | Filet | tests de `ps_proto::boot` (compteur, fenêtre, 2 resets minimum, filet autorisé) | émulation du vrai démarrage de `bootstrap.bin` (drapeaux de reset, RAM non initialisée préchargée, parité RAM) et du filet : page 0 seule effacée au 3e échec ; rien d'effacé en niveau 2, avec un chargeur inconnu, après POR/OBL |
 | Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés ; pour le firmware : aucun bloquant, 10 points corrigés, puis une 2e revue : 4 importants et 8 mineurs traités, voir l'historique git) |
 

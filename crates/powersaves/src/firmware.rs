@@ -64,6 +64,8 @@ pub enum Error {
     Changed,
     #[error("remplacer le firmware Datel demande le SHA-256 attendu de l'image (noté après emu/check.sh)")]
     NeedsExpectedSha,
+    #[error("image sans sceau valide (SEAL + CRC32 en fin d'image) : notre firmware s'effacerait au démarrage. Utiliser l'image produite par emu/check.sh")]
+    NotSealed,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -74,6 +76,7 @@ pub struct Image {
     data: Vec<u8>,
     raw_len: usize,
     sha256: [u8; 32],
+    sealed: bool,
 }
 
 impl Image {
@@ -100,7 +103,7 @@ impl Image {
             ))
         })?;
         let sha256 = Sha256::digest(raw).into();
-        Ok(Self { data, raw_len: raw.len(), sha256 })
+        Ok(Self { data, raw_len: raw.len(), sha256, sealed: ps_proto::seal::verify(raw) })
     }
 
     /// N, en Ko.
@@ -121,6 +124,11 @@ impl Image {
     /// SHA-256 du fichier d'origine, en hexadécimal.
     pub fn sha256_hex(&self) -> String {
         self.sha256.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Sceau de fin valide (`ps_proto::seal`), exigé pour notre firmware.
+    pub fn sealed(&self) -> bool {
+        self.sealed
     }
 
     /// Firmware Datel v1.55 (retour au firmware d'origine).
@@ -348,6 +356,9 @@ pub fn flash<T: Transport>(
 ) -> Result<()> {
     if confirm.sha256 != image.sha256 {
         return Err(Error::WrongImage);
+    }
+    if !image.sealed && !image.is_datel_v155() {
+        return Err(Error::NotSealed);
     }
     let before = ps.firmware()?;
     if before != *shown {

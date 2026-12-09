@@ -28,6 +28,15 @@ cargo build -q --release --features emu-net --target-dir target/emu-net
 "$BIN/llvm-objcopy" -O binary target/emu-update/thumbv6m-none-eabi/release/powersaves-fw "$OUT/emu-update.bin"
 "$BIN/llvm-objcopy" -O binary target/emu-net/thumbv6m-none-eabi/release/powersaves-fw "$OUT/emu-net.bin"
 
+# Sceau (ps_proto::seal) : SEAL + CRC32 zlib, ajouté à la fin exacte de l'image telle que la calcule
+# __pre_init (__sidata + taille de .data). Sans sceau valide, le firmware efface sa page 0.
+seal() {
+    "$PY" -I emu/seal.py "$BIN/llvm-nm" "$1" "$2"
+}
+seal target/thumbv6m-none-eabi/release/powersaves-fw "$OUT/bootstrap.bin"
+seal target/emu-update/thumbv6m-none-eabi/release/powersaves-fw "$OUT/emu-update.bin"
+seal target/emu-net/thumbv6m-none-eabi/release/powersaves-fw "$OUT/emu-net.bin"
+
 echo "== Image"
 "$PY" -I - "$OUT/bootstrap.bin" <<'EOF'
 import sys, struct
@@ -46,6 +55,23 @@ for n, v in (("FLASH_OPTKEYR", 0x40022008), ("OPTKEY1", 0x08192A3B), ("OPTKEY2",
     chk(f"aucune trace de {n}", d.count(struct.pack('<I', v)) == 0)
 sys.exit(0 if ok else 1)
 EOF
+
+echo "== Vérification au démarrage (early.rs)"
+NM=$("$BIN/llvm-nm" target/thumbv6m-none-eabi/release/powersaves-fw)
+addr() { echo "$NM" | awk -v s="$1" '$3==s {print "0x"$1}'; }
+PRE=$(addr __pre_init); NET0=$(addr __ps_net_start); NET1=$(addr __ps_net_end); RST=$(addr Reset)
+"$PY" -I emu/early_layout.py "$OUT/bootstrap.bin" "$PRE" "$NET0" "$NET1" "$RST"
+"$BIN/llvm-objdump" -d --no-show-raw-insn --start-address="$PRE" --stop-address="$NET1" target/thumbv6m-none-eabi/release/powersaves-fw > "$OUT/early.s"
+bad=$(grep -E '\s(bl|bx)\s|\sblx\s+0x' "$OUT/early.s" || true)
+[ -z "$bad" ] || { echo "ÉCHEC appel depuis __pre_init : $bad"; exit 1; }
+far=$(grep -oE '\sb[a-z]*\s+0x[0-9a-f]+' "$OUT/early.s" | awk '{print $2}' | while read -r a; do [ $((a)) -ge $((PRE)) ] && [ $((a)) -lt $((NET1)) ] || echo "$a"; done || true)
+[ -z "$far" ] || { echo "ÉCHEC saut hors de __pre_init : $far"; exit 1; }
+echo "OK    __pre_init : aucun appel, tous les sauts restent dans le code de démarrage"
+# La routine exécutée en RAM ne doit lire aucun littéral hors du bloc copié.
+"$BIN/llvm-objdump" -d --no-show-raw-insn --start-address="$NET0" --stop-address="$NET1" target/thumbv6m-none-eabi/release/powersaves-fw > "$OUT/net0.s"
+lits=$(grep -oE '@ 0x[0-9a-f]+' "$OUT/net0.s" | awk '{print $2}' | while read -r a; do [ $((a)) -ge $((NET0)) ] && [ $((a)) -lt $((NET1)) ] || echo "$a"; done || true)
+[ -z "$lits" ] || { echo "ÉCHEC littéral hors de la routine copiée : $lits"; exit 1; }
+echo "OK    routine du filet autonome (littéraux dans le bloc copié)"
 
 echo "== Code en RAM"
 "$BIN/llvm-objdump" -d --no-show-raw-insn --section=.data target/thumbv6m-none-eabi/release/powersaves-fw > "$OUT/ram.s"
@@ -73,4 +99,5 @@ PS_STATE_ADDR=$("$BIN/llvm-nm" target/thumbv6m-none-eabi/release/powersaves-fw |
 export PS_STATE_ADDR
 "$PY" -I emu/update_emu.py "$OUT/emu-update.bin" "$OUT/emu-net.bin" "$OUT/bootstrap.bin" ${1:+"$1"} | tee "$OUT/emu.log"
 grep -q "^TOUT VERT" "$OUT/emu.log"
-echo "Image prête : $OUT/bootstrap.bin"
+cp "$OUT/bootstrap.bin" target/bootstrap.bin
+echo "Image prête (scellée) : $(pwd)/target/bootstrap.bin"
