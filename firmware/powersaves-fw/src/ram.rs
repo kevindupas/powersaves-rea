@@ -4,7 +4,8 @@
 //! `inline(always)` dans les deux points d'entrée, vérifié sur le désassemblage de l'image),
 //! sortie toujours par `OBL_LAUNCH` (rechargement des option bytes, donc de l'empty check).
 
-use crate::reg::{self, flash, iwdg, systick, usb};
+use crate::reg::{self, flash, iwdg, scb, sys, systick, usb};
+use ps_proto::boot;
 use ps_proto::update::{self, Error, Flash, PACKET, Progress, Updater};
 
 /// Attente maximale d'une opération flash (tours de boucle ; MER ~40 ms au pire).
@@ -19,6 +20,8 @@ struct RamFlash;
 fn wait_idle() -> Result<(), Error> {
     let mut n = 0;
     while reg::rd(flash::SR) & flash::SR_BSY != 0 {
+        // Sans effet si le chien de garde n'est pas lancé.
+        reg::wr(iwdg::KR, iwdg::KEY_RELOAD);
         n += 1;
         if n == FLASH_POLLS {
             return Err(Error::Hw);
@@ -84,28 +87,50 @@ impl Flash for RamFlash {
     }
 }
 
-/// Débranche (pull-up D+ coupé), laisse l'hôte le voir, puis recharge les option bytes.
+/// Attente active d'environ 50 ms à 48 MHz (4 cycles par tour au moins).
 #[inline(always)]
-fn detach_and_reload() -> ! {
-    reg::clr(usb::BCDR, usb::BCDR_DPPU);
-    // ~50 ms à 48 MHz (4 cycles par tour au moins).
+fn pause() {
     let mut i = 0u32;
     while i < 600_000 {
         unsafe { core::arch::asm!("nop") };
         i += 1;
     }
-    reg::set(flash::CR, flash::CR_OBL_LAUNCH);
+}
+
+/// Débranche (pull-up D+ coupé), laisse l'hôte le voir, puis recharge les option bytes
+/// (RM0091 §3.5.5 : `OBL_LAUNCH` provoque un reset). Réessaie si le reset n'est pas venu.
+#[inline(always)]
+fn detach_and_reload() -> ! {
+    reg::clr(usb::BCDR, usb::BCDR_DPPU);
+    pause();
+    loop {
+        reg::set(flash::CR, flash::CR_OBL_LAUNCH);
+        pause();
+    }
+}
+
+/// Reset système sans appel de fonction (`SCB::sys_reset` est en flash) : AIRCR.SYSRESETREQ.
+#[inline(always)]
+fn system_reset() -> ! {
+    unsafe { core::arch::asm!("dsb") };
+    reg::wr(scb::AIRCR, scb::AIRCR_VECTKEY | scb::AIRCR_SYSRESETREQ);
+    unsafe { core::arch::asm!("dsb") };
     loop {
         unsafe { core::arch::asm!("nop") };
     }
 }
 
 /// Filet de secours : efface la page 0 (mot 0 = FFFFFFFF), puis `OBL_LAUNCH` : la puce démarre
-/// sur le chargeur ST (DFU USB).
+/// sur le chargeur ST (DFU USB). Si le chargeur ST ne peut pas prendre la main (protection niveau
+/// 2, chargeur inconnu), rien n'est effacé : simple reset.
 #[unsafe(link_section = ".data.ramfunc")]
 #[inline(never)]
 pub fn net() -> ! {
     unsafe { core::arch::asm!("cpsid i") };
+    let id = unsafe { core::ptr::read_volatile(sys::BOOTLOADER_ID as *const u8) };
+    if !boot::net_allowed(reg::rd(flash::OBR), id) {
+        system_reset();
+    }
     let mut f = RamFlash;
     f.unlock();
     for _ in 0..update::ERASE_TRIES {

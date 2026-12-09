@@ -1,6 +1,7 @@
 # Émulation (Unicorn) de la vraie routine de mise à jour / du filet du firmware PowerSaves.
 # Modèles d'après RM0091 : contrôleur flash (KEYR, CR PG/PER/MER/STRT/LOCK/OBL_LAUNCH, SR),
-# endpoint USB 1 OUT (EP1R : CTR_RX rc_w0, STAT_RX/DTOG à bascule), PMA en accès 16 bits.
+# endpoint USB 1 OUT (EP1R : CTR_RX rc_w0, STAT_RX/DTOG à bascule), PMA en accès 16 bits,
+# FLASH_OBR, identifiant du chargeur ST (0x1FFFF6A6, AN2606), AIRCR (reset système).
 import sys, struct
 from unicorn import *
 from unicorn.arm_const import *
@@ -10,13 +11,16 @@ FREG = 0x40022000
 EP1R, BTABLE, BCDR = 0x40005C04, 0x40005C50, 0x40005C58
 PMA = 0x40006000
 SYST_CSR = 0xE000E010
+AIRCR = 0xE000ED0C
+# OBR par défaut : protection niveau 1, parité RAM inactive (bit 14 à 1).
+OBR_DEFAULT = (1 << 14) | 0b010
 
 
 class Stop(Exception):
     pass
 
 
-def run(fw, packets, initial_flash=None, max_insn=50_000_000, label=""):
+def run(fw, packets, initial_flash=None, max_insn=50_000_000, label="", bl_id=0xA1, obr=OBR_DEFAULT):
     """packets : liste de (bytes, count) livrés dans l'ordre sur EP1 OUT."""
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     img = (initial_flash if initial_flash is not None else fw).ljust(FSIZE, b'\xff')
@@ -29,6 +33,7 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label=""):
     uc.mem_map(0x20000000, 0x2000)
     uc.mem_map(0x1FFFC000, 0x4000)
     uc.mem_write(0x1FFFC000, b'\xff' * 0x4000)
+    uc.mem_write(0x1FFFF6A6, bytes([bl_id]))
     for base in (0x40000000, 0x40010000, 0x40020000):
         uc.mem_map(base, 0x10000)
     uc.mem_map(0x48000000, 0x2000)
@@ -36,7 +41,7 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label=""):
 
     st = dict(locked=True, keyseq=0, cr=0x80, ar=0, ep_ctr=False, stat_rx=2, dtog=0,
               pkt=0, obl=False, detached=False, errors=[], fix=None, prog=[], erased_all=0,
-              erased_pages=[], dppu=True)
+              erased_pages=[], dppu=True, sysreset=False)
     flash = bytearray(img)
 
     def load_packet():
@@ -65,6 +70,8 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label=""):
             v = 0x20
         elif addr == FREG + 0x10:
             v = st['cr']
+        elif addr == FREG + 0x1C:   # OBR
+            v = obr
         elif addr == SYST_CSR:
             v = 0x10007   # COUNTFLAG toujours : 1 ms par lecture
         elif addr == 0x40021034:  # RCC_CR2 : HSI48 prêt
@@ -147,6 +154,14 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label=""):
                 st['prog'].append(off)
             st['fix'] = (off, bytes(flash[off:off + size]))
 
+    def on_scb_write(uc, acc, addr, size, val, ud):
+        if addr == AIRCR:
+            if val == 0x05FA0004:
+                st['sysreset'] = True
+                uc.emu_stop()
+            else:
+                st['errors'].append(f"AIRCR écrit {val:#x}")
+
     def sync_flash():
         uc.mem_write(FLASH, bytes(flash))
         uc.mem_write(0, bytes(flash))
@@ -165,6 +180,7 @@ def run(fw, packets, initial_flash=None, max_insn=50_000_000, label=""):
     uc.hook_add(UC_HOOK_MEM_READ, on_read, begin=0xE000E010, end=0xE000E010)
     uc.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=0x40000000, end=0x4002FFFF)
     uc.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=FLASH, end=FLASH + FSIZE - 1)
+    uc.hook_add(UC_HOOK_MEM_WRITE, on_scb_write, begin=AIRCR, end=AIRCR)
     uc.hook_add(UC_HOOK_CODE, on_code)
     sp, rv = struct.unpack_from('<II', fw, 0)
     uc.reg_write(UC_ARM_REG_SP, sp)
@@ -231,4 +247,13 @@ if __name__ == '__main__':
     allok &= check("filet : page 0 effacée seule, OBL_LAUNCH, aucune erreur",
                    not s['errors'] and s['obl'] and s['detached'] and s['erased_pages'] == [0] and s['erased_all'] == 0
                    and s['flash'][:PAGE] == b'\xff' * PAGE and s['flash'][PAGE:len(net)] == net[PAGE:], detail=(s['errors'][:3], s['erased_pages']))
+    untouched = lambda s: (not s['errors'] and s['sysreset'] and not s['obl'] and not s['erased_pages']
+                           and not s['erased_all'] and not s['prog'] and s['flash'][:len(net)] == net)
+    s = run(net, [], obr=OBR_DEFAULT | 0b110)
+    allok &= check("filet, protection niveau 2 : rien d'effacé, reset système", untouched(s), detail=(s['errors'][:3], s['erased_pages']))
+    for bl in (0x00, 0xA0, 0xA2, 0xFF):
+        s = run(net, [], bl_id=bl)
+        allok &= check(f"filet, chargeur {bl:#04x} : rien d'effacé, reset système", untouched(s), detail=(s['errors'][:3], s['erased_pages']))
+    s = run(net, [], obr=0b010)  # parité RAM active : n'empêche pas le filet lui-même
+    allok &= check("filet, parité RAM active : page 0 effacée, OBL_LAUNCH", not s['errors'] and s['obl'] and s['erased_pages'] == [0])
     print("TOUT VERT" if allok else "DES ÉCHECS")

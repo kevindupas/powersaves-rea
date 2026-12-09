@@ -150,6 +150,13 @@ pub mod systick {
     pub const CSR_COUNTFLAG: u32 = 1 << 16;
 }
 
+/// System control block du Cortex-M0 (PM0215 §4.3.5).
+pub mod scb {
+    pub const AIRCR: u32 = 0xE000_ED0C;
+    pub const AIRCR_VECTKEY: u32 = 0x05FA << 16;
+    pub const AIRCR_SYSRESETREQ: u32 = 1 << 2;
+}
+
 /// Mémoire système et identifiants (RM0091 §33, AN2606).
 pub mod sys {
     /// Identifiant du chargeur ST (AN2606 : 0xA1 attendu sur STM32F04x).

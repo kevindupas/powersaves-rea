@@ -12,15 +12,17 @@ mod hid;
 mod init;
 mod ram;
 mod reg;
+mod usbdev;
 
 use core::sync::atomic::Ordering;
 use cortex_m_rt::{ExceptionFrame, entry, exception};
 use ps_proto::Report;
+use ps_proto::boot::{Outcome, Watch};
 use ps_proto::engine::{Action, Engine};
 use ps_proto::update::Updater;
 use stm32_usbd::{MemoryAccess, UsbBus, UsbPeripheral};
 use usb_device::bus::UsbBusAllocator;
-use usb_device::device::{StringDescriptors, UsbDeviceBuilder, UsbDeviceState, UsbRev, UsbVidPid};
+use usb_device::device::UsbDeviceState;
 
 /// Périphérique USB du STM32F042 pour `stm32-usbd` (mêmes valeurs que stm32f0xx-hal 0.18).
 struct Usb;
@@ -106,40 +108,24 @@ fn main() -> ! {
     let bus: &'static UsbBusAllocator<UsbBus<Usb>> =
         cortex_m::singleton!(: UsbBusAllocator<UsbBus<Usb>> = UsbBus::new(Usb)).unwrap();
     let mut hid = hid::Hid::new(bus);
-    let mut dev = UsbDeviceBuilder::new(bus, UsbVidPid(0x1C1A, 0x03D5))
-        .strings(&[StringDescriptors::default()
-            .manufacturer("Datel")
-            .product("3DS Powersaves")
-            .serial_number(serial())])
-        .unwrap()
-        .usb_rev(UsbRev::Usb200)
-        .device_release(0x0200)
-        .self_powered(true)
-        .max_power(100)
-        .unwrap()
-        .max_packet_size_0(64)
-        .unwrap()
-        .build();
+    let mut dev = usbdev::build(bus, serial());
 
     let mut engine = Engine::new();
     engine.bus_enabled = false;
     let mut board = board::Board;
     let mut pending: Option<Report> = None;
-    let mut watching = true;
+    let mut watch = Watch::new();
 
     loop {
         init::feed_watchdog();
         dev.poll(&mut [&mut hid]);
 
-        if watching {
-            if dev.state() == UsbDeviceState::Configured {
-                boot::ok();
-                watching = false;
-            } else if boot::MS.load(Ordering::Relaxed) >= boot::WINDOW_MS {
-                watching = false;
-                if hid.bus_reset_seen {
-                    boot::fail_restart();
-                }
+        if !watch.done() {
+            let now = boot::MS.load(Ordering::Relaxed);
+            match watch.step(now, hid.bus_reset_seen, dev.state() == UsbDeviceState::Configured) {
+                Some(Outcome::Ok) => boot::ok(),
+                Some(Outcome::Failed) => boot::fail_restart(),
+                None => {}
             }
         }
 
@@ -180,6 +166,12 @@ fn SysTick() {
     // Seule l'interruption écrit : lecture puis écriture suffisent (pas d'atomique RMW sur M0).
     let ms = boot::MS.load(Ordering::Relaxed);
     boot::MS.store(ms.wrapping_add(1), Ordering::Relaxed);
+}
+
+#[exception]
+unsafe fn NonMaskableInt() {
+    // Erreur de parité RAM ou autre : traitée comme une faute.
+    boot::fault()
 }
 
 #[exception]

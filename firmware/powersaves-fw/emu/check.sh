@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Vérifications du firmware sans matériel (doc firmware §7.5) :
+#  0. tests : logique (ps-proto), descripteurs USB face à Datel (../hosttest) ;
 #  1. image : taille, vecteurs, aucune clé ni adresse des option bytes ;
 #  2. code en RAM (.data) : aucun appel ni saut vers la flash ;
 #  3. émulation (Unicorn) de la vraie routine de mise à jour et du filet.
@@ -10,6 +11,12 @@ cd "$(dirname "$0")/.."
 PY=${PYTHON:-python3}
 OUT=$(mktemp -d)
 BIN=$(dirname "$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)")
+
+echo "== Tests sur le Mac (ps-proto, descripteurs USB)"
+for d in ../../crates/ps-proto ../hosttest; do
+    log=$(cd "$d" && cargo test -q 2>&1) || { echo "$log"; echo "ÉCHEC tests $d"; exit 1; }
+    echo "OK    $d : $(echo "$log" | grep -oE '[0-9]+ passed' | awk '{n+=$1} END {print n}') tests"
+done
 
 cargo build -q --release
 cargo build -q --release --features emu-update --target-dir target/emu-update
@@ -46,6 +53,15 @@ echo "OK    aucun bl/blx/bx"
 far=$(grep -E '^\s*2000[0-9a-f]{4}:\s+b[a-z]*\s' "$OUT/ram.s" | grep -oE '0x[0-9a-f]+ <' | awk '{print $1}' | while read -r a; do [ $((a)) -lt $((0x20000000)) ] && echo "$a"; done || true)
 [ -z "$far" ] || { echo "ÉCHEC saut hors RAM : $far"; exit 1; }
 echo "OK    tous les sauts restent en RAM"
+# Pas de saut indirect (écriture de pc) ni d'adresse flash en littéral (pointeur de fonction).
+if grep -qE '\s(mov|add)\s+pc,|\sldr\s+pc,|\spop\s.*pc' "$OUT/ram.s"; then
+    echo "ÉCHEC écriture de pc dans le code en RAM :"; grep -E '\s(mov|add)\s+pc,|\sldr\s+pc,|\spop\s.*pc' "$OUT/ram.s"; exit 1
+fi
+echo "OK    aucune écriture de pc"
+if grep -qiE '\.word\s+0x080' "$OUT/ram.s"; then
+    echo "ÉCHEC adresse flash en littéral :"; grep -iE '\.word\s+0x080' "$OUT/ram.s"; exit 1
+fi
+echo "OK    aucune adresse flash en littéral"
 
 echo "== Émulation"
 "$PY" -I emu/update_emu.py "$OUT/emu-update.bin" "$OUT/emu-net.bin" "$OUT/bootstrap.bin" ${1:+"$1"} | tee "$OUT/emu.log"

@@ -120,11 +120,14 @@ impl<B: UsbBus> UsbClass<B> for Hid<'_, B> {
                     d[2..].copy_from_slice(&HID_DESCRIPTOR);
                     xfer.accept_with(&d).ok()
                 }
-                _ => xfer.reject().ok(),
+                // Autre descripteur : laissé à usb-device (qui refusera).
+                _ => None,
             },
             (RequestType::Class, GET_IDLE) => xfer.accept_with(&[self.idle]).ok(),
             (RequestType::Class, GET_PROTOCOL) => xfer.accept_with(&[self.protocol]).ok(),
-            _ => xfer.reject().ok(),
+            (RequestType::Class, _) => xfer.reject().ok(),
+            // Requêtes standard (GET_STATUS, GET_INTERFACE…) : traitées par usb-device.
+            _ => None,
         };
     }
 
@@ -142,7 +145,9 @@ impl<B: UsbBus> UsbClass<B> for Hid<'_, B> {
                 self.protocol = req.value as u8;
                 xfer.accept().ok()
             }
-            _ => xfer.reject().ok(),
+            (RequestType::Class, _) => xfer.reject().ok(),
+            // Requêtes standard (SET_INTERFACE…) : traitées par usb-device.
+            _ => None,
         };
     }
 }
