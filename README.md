@@ -14,7 +14,7 @@ Reverse engineering of the **Datel PowerSaves 3DS** (model AS233), and an attemp
 
 ## The goal
 
-Read, then write, the save of a Pokémon Black/White cartridge from a computer, without a console. It was meant to become a plugin for [gen3-to-bw](https://github.com/kevindupas/gen3-to-bw), which now uses a 3DS with Checkpoint and ftpd instead.
+Read, then write, the save of a Pokémon Black/White cartridge from a computer, without a console. It was meant to become a plugin for [PokeHop](https://github.com/kevindupas/pokehop), which now uses a 3DS with Checkpoint and ftpd instead.
 
 The problem: Black and White are **infrared cards**. Their save chip can only be reached after a `00` byte followed by a pause of about 60 µs. Datel's firmware does not make that pause.
 
