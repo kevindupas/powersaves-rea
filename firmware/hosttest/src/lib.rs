@@ -1,4 +1,4 @@
-//! Reprend tels quels les fichiers USB du firmware pour les tester avec un faux bus.
+//! Reuses the firmware's USB source files as is, to test them with a fake bus.
 
 #[path = "../../powersaves-fw/src/hid.rs"]
 pub mod hid;

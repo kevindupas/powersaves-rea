@@ -1,5 +1,5 @@
-//! Suivi des démarrages ratés et filet de secours (doc firmware §7.4). Les décisions sont dans
-//! `ps_proto::boot` (testées sur le Mac) ; ici, seulement les accès au matériel.
+//! Failed boot tracking and safety net (firmware doc §7.4). The decisions are in
+//! `ps_proto::boot` (tested on the development host); here, only the hardware accesses.
 
 use crate::reg::{self, flash, rcc};
 use core::mem::MaybeUninit;
@@ -9,13 +9,13 @@ use ps_proto::boot::{self as logic, MAGIC, Next};
 #[unsafe(link_section = ".uninit.BOOT")]
 static mut STATE: MaybeUninit<[u32; 2]> = MaybeUninit::uninit();
 
-/// Millisecondes depuis le démarrage (SysTick).
+/// Milliseconds since boot (SysTick).
 pub static MS: AtomicU32 = AtomicU32::new(0);
-/// Drapeaux de reset lus au démarrage (RCC_CSR >> 24).
+/// Reset flags read at boot (RCC_CSR >> 24).
 pub static RESET_FLAGS: AtomicU32 = AtomicU32::new(0);
-/// USB configuré depuis ce démarrage : une faute ne compte plus comme un échec.
+/// USB configured since this boot: a fault no longer counts as a failure.
 pub static CONFIRMED: AtomicBool = AtomicBool::new(false);
-/// Copie du compteur (évite de relire la RAM non initialisée).
+/// Copy of the counter (avoids reading the uninitialized RAM again).
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn store(n: u32) {
@@ -23,21 +23,21 @@ fn store(n: u32) {
     unsafe { core::ptr::addr_of_mut!(STATE).write(MaybeUninit::new([MAGIC, n])) };
 }
 
-/// Nombre d'échecs d'affilée mémorisés.
+/// Number of stored failures in a row.
 pub fn failure_count() -> u32 {
     COUNT.load(Ordering::Relaxed)
 }
 
-/// Au démarrage : lit et efface les drapeaux de reset, établit le compteur (la RAM non
-/// initialisée n'est lue que si elle compte, jamais avec la parité RAM active). Un reset du chien
-/// de garde compte comme un échec.
+/// At boot: reads and clears the reset flags, establishes the counter (the uninitialized RAM is
+/// only read if it matters, never with RAM parity enabled). A watchdog reset counts as a
+/// failure.
 pub fn start() {
     let flags = reg::rd(rcc::CSR) >> 24;
     reg::set(rcc::CSR, rcc::CSR_RMVF);
     RESET_FLAGS.store(flags, Ordering::Relaxed);
     let parity = logic::ram_parity_on(reg::rd(flash::OBR));
     let n = logic::start_count(flags, parity, || {
-        // Lecture volatile : le compilateur ne peut pas l'avancer avant les tests (parité RAM).
+        // Volatile read: the compiler cannot move it ahead of the checks (RAM parity).
         logic::stored(unsafe { core::ptr::read_volatile(core::ptr::addr_of!(STATE) as *const [u32; 2]) })
     });
     store(n);
@@ -46,7 +46,7 @@ pub fn start() {
     }
 }
 
-/// Le firmware marche (USB configuré) : compteur à zéro.
+/// The firmware works (USB configured): counter to zero.
 pub fn ok() {
     CONFIRMED.store(true, Ordering::Relaxed);
     if failure_count() != 0 {
@@ -60,7 +60,7 @@ fn record() -> Next {
     next
 }
 
-/// Échec : filet au 3e, sinon redémarrage.
+/// Failure: safety net on the 3rd, otherwise restart.
 pub fn fail_restart() -> ! {
     if record() == Next::Net {
         crate::ram::net();
@@ -68,8 +68,8 @@ pub fn fail_restart() -> ! {
     cortex_m::peripheral::SCB::sys_reset()
 }
 
-/// Faute (HardFault, NMI, panique) : échec tant que l'USB n'a pas été configuré, sinon simple
-/// redémarrage.
+/// Fault (HardFault, NMI, panic): a failure as long as USB has not been configured, otherwise a
+/// plain restart.
 pub fn fault() -> ! {
     if logic::fault_counts(CONFIRMED.load(Ordering::Relaxed)) {
         fail_restart()

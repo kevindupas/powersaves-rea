@@ -1,98 +1,98 @@
-//! Machine à états des commandes (doc firmware, section 6.6).
+//! Command state machine (firmware doc, section 6.6).
 //!
-//! Le firmware appelle [`Engine::on_out`] à chaque rapport OUT reçu, et [`Engine::next_in`] chaque
-//! fois que l'endpoint IN est libre. Tout le reste (ordre des octets, /CS, attentes) est décidé ici.
+//! The firmware calls [`Engine::on_out`] for each OUT report received, and [`Engine::next_in`] each
+//! time the IN endpoint is free. Everything else (byte order, /CS, waits) is decided here.
 //!
-//! Différences voulues avec le firmware Datel :
-//! - SPI : après un premier octet `00` (cartes infrarouges), octet envoyé lentement puis pause de
-//!   [`Engine::ir_delay_us`] (Datel enchaîne sans attendre, d'où l'échec sur Noir/Blanc) ;
-//! - délais maximaux sur toutes les attentes (D0, WIP), avec compteur d'erreurs ;
-//! - `0x16` et `0x17` renvoient leur réponse (Datel se bloque si elle n'est pas vide) ;
-//! - commandes sur plusieurs rapports pour toutes les commandes de bus (Datel : 13, 14, 15, 30) ;
-//! - un rapport OUT reçu pendant une réponse l'abandonne et démarre une nouvelle commande ;
-//! - `99 N` refusé si N = 0 ou N > 32 (Datel accepte tout, et déborde de la flash) ;
-//! - commande `0xE0` (informations, lecture seule) en plus ;
-//! - commandes cartouche désactivables ([`Engine::bus_enabled`], firmware « bootstrap ») : elles
-//!   sont alors consommées (y compris leurs rapports de suite) sans toucher au matériel ni répondre.
+//! Intentional differences from the Datel firmware:
+//! - SPI: after a first byte `00` (infrared cards), byte sent slowly then a pause of
+//!   [`Engine::ir_delay_us`] (Datel carries on without waiting, hence the failure on Black/White);
+//! - timeouts on all waits (D0, WIP), with an error counter;
+//! - `0x16` and `0x17` return their response (Datel hangs if it is not empty);
+//! - multi-report commands for all bus commands (Datel: 13, 14, 15, 30);
+//! - an OUT report received during a response aborts it and starts a new command;
+//! - `99 N` rejected if N = 0 or N > 32 (Datel accepts anything, and overruns the flash);
+//! - additional `0xE0` command (information, read-only);
+//! - cartridge commands can be disabled ([`Engine::bus_enabled`], "bootstrap" firmware): they are
+//!   then consumed (including their continuation reports) without touching the hardware or responding.
 //!
-//! Réponse à `0xE0` (un rapport) : `PSFW`, version du protocole, nombre d'attentes abandonnées
-//! (u16 LE), octet d'état, puis 56 octets :
-//! - sans argument : résumé rempli par [`Hw::info`], octet d'état = bit 0 : commandes cartouche
-//!   actives ;
-//! - avec une adresse (4 octets LE) : 56 octets de mémoire lus par [`Hw::read_mem`] si toute la
-//!   plage est dans [`readable`] (octet d'état = 1), sinon des zéros (octet d'état = 0).
+//! Response to `0xE0` (one report): `PSFW`, protocol version, number of waits that timed out
+//! (u16 LE), status byte, then 56 bytes:
+//! - without argument: summary filled in by [`Hw::info`], status byte = bit 0: cartridge commands
+//!   enabled;
+//! - with an address (4 bytes LE): 56 bytes of memory read by [`Hw::read_mem`] if the whole range is
+//!   within [`readable`] (status byte = 1), otherwise zeros (status byte = 0).
 
 use crate::report::{Header, cmd};
 use crate::{REPORT, Report};
 
-/// Accès au matériel, fournis par le firmware (ou par un double en test).
+/// Hardware access, provided by the firmware (or by a mock in tests).
 pub trait Hw {
-    /// Coupe la cartouche (PB8 = 1, broches en analogique).
+    /// Cuts power to the cartridge (PB8 = 1, pins in analog mode).
     fn power_off(&mut self);
-    /// Alimente la cartouche (PB8 = 0, /CS1 = /CS2 = 1, CLK = 1, D0–D7 en entrée).
+    /// Powers the cartridge (PB8 = 0, /CS1 = /CS2 = 1, CLK = 1, D0–D7 as inputs).
     fn power_on(&mut self);
     /// /CS1 = 0.
     fn rom_select(&mut self);
     /// /CS1 = 1.
     fn rom_release(&mut self);
-    /// D0–D7 en sortie, chaque octet : CLK = 0, ODR = octet, CLK = 1 ; puis D0–D7 en entrée.
+    /// D0–D7 as outputs, for each byte: CLK = 0, ODR = byte, CLK = 1; then D0–D7 as inputs.
     fn rom_write(&mut self, bytes: &[u8]);
-    /// CLK = 0, lecture de D0–D7, CLK = 1.
+    /// CLK = 0, read D0–D7, CLK = 1.
     fn rom_read(&mut self) -> u8;
-    /// `n` coups d'horloge (CLK = 0 puis 1), sans lecture.
+    /// `n` clock pulses (CLK = 0 then 1), without reading.
     fn rom_pulses(&mut self, n: u8);
-    /// CLK = 0, lecture de D0 ; tant que D0 = 0 : CLK = 1, CLK = 0, relecture ; puis CLK = 1.
-    /// Faux si D0 est resté à 0 après `max_polls` lectures.
+    /// CLK = 0, read D0; while D0 = 0: CLK = 1, CLK = 0, read again; then CLK = 1.
+    /// False if D0 is still 0 after `max_polls` reads.
     fn rom_wait_d0(&mut self, max_polls: u32) -> bool;
-    /// /CS2 = 0, MOSI (PA7) en sortie.
+    /// /CS2 = 0, MOSI (PA7) as output.
     fn spi_select(&mut self);
-    /// MOSI en entrée, /CS2 = 1.
+    /// MOSI as input, /CS2 = 1.
     fn spi_release(&mut self);
-    /// Un octet en mode 0, MSB d'abord. `slow` : horloge réduite (≤ 1 MHz).
+    /// One byte in mode 0, MSB first. `slow`: reduced clock (≤ 1 MHz).
     fn spi_xfer(&mut self, out: u8, slow: bool) -> u8;
-    /// Attente active.
+    /// Busy wait.
     fn delay_us(&mut self, us: u32);
-    /// Remplit les octets 8 à 63 de la réponse à `0xE0` sans argument (option bytes, identifiant
-    /// du chargeur ST, cause du dernier reset…).
+    /// Fills bytes 8 to 63 of the response to `0xE0` without argument (option bytes, ST bootloader
+    /// ID, cause of the last reset…).
     fn info(&mut self, out: &mut [u8]);
-    /// Lit `out.len()` octets à `addr`. N'est appelée que si [`readable`] l'autorise.
+    /// Reads `out.len()` bytes at `addr`. Only called if [`readable`] allows it.
     fn read_mem(&mut self, addr: u32, out: &mut [u8]);
 }
 
-/// Zones lisibles par `0xE0` : flash (32 Ko), puis mémoire système (chargeur ST, UID) et option
-/// bytes. Que de la mémoire : aucun registre de périphérique, dont la lecture pourrait avoir un
-/// effet.
+/// Regions readable through `0xE0`: flash (32 KB), then system memory (ST bootloader, UID) and
+/// option bytes. Memory only: no peripheral registers, since reading them could have side
+/// effects.
 pub const READABLE: [(u32, u32); 2] = [(0x0800_0000, 0x0800_8000), (0x1FFF_C400, 0x1FFF_F810)];
 
-/// Vrai si `len` octets à partir de `addr` sont tous dans une seule zone de [`READABLE`].
+/// True if `len` bytes starting at `addr` all lie within a single region of [`READABLE`].
 pub fn readable(addr: u32, len: u32) -> bool {
     let Some(end) = addr.checked_add(len) else { return false };
     READABLE.iter().any(|&(lo, hi)| lo <= addr && end <= hi)
 }
 
-/// Ce que le firmware doit faire après un rapport OUT.
+/// What the firmware must do after an OUT report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
-    /// `0x08` / `0x09` : couper le pull-up USB puis redémarrer.
+    /// `0x08` / `0x09`: disable the USB pull-up, then reboot.
     Reboot,
-    /// `99 N` validé : lancer la mise à jour de N Ko (voir [`crate::update`]).
+    /// `99 N` validated: start the N KB update (see [`crate::update`]).
     Update(u8),
 }
 
-/// Pause après un premier octet SPI `00`, en µs (à régler sur la carte, ~60 µs).
+/// Pause after a first SPI byte `00`, in µs (to be tuned on the board, ~60 µs).
 pub const IR_DELAY_US: u32 = 60;
-/// Lectures maximales de D0 avant abandon (~0,5 s à ~2 MHz).
+/// Maximum number of D0 reads before giving up (~0.5 s at ~2 MHz).
 pub const D0_MAX_POLLS: u32 = 1_000_000;
-/// Octets `FF` maximaux en attente de WIP (~4 s à ~2 MHz).
+/// Maximum number of `FF` bytes while waiting for WIP (~4 s at ~2 MHz).
 pub const WIP_MAX_POLLS: u32 = 1_000_000;
-/// Taille d'un bloc de `0x30`.
+/// Size of a `0x30` block.
 pub const CTR_BLOCK: u16 = 0x200;
-/// Taille maximale d'une mise à jour, en Ko (flash de 32 Ko).
+/// Maximum size of an update, in KB (32 KB flash).
 pub const MAX_UPDATE_KB: u8 = 32;
-/// Début de la réponse à `0xE0`.
+/// Start of the response to `0xE0`.
 pub const INFO_MAGIC: [u8; 4] = *b"PSFW";
-/// Version du protocole de ce firmware (octet 4 de la réponse à `0xE0`).
+/// Protocol version of this firmware (byte 4 of the response to `0xE0`).
 pub const PROTO_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,25 +112,25 @@ fn bus_of(c: u8) -> Option<Bus> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Idle,
-    /// Octets de commande encore attendus dans les rapports suivants.
+    /// Command bytes still expected in the following reports.
     Command { c: u8, sent: u16, left: u16, resp: u16 },
-    /// Réponse en cours ; `block` = octets envoyés depuis la dernière attente D0 (`0x30`).
+    /// Response in progress; `block` = bytes sent since the last D0 wait (`0x30`).
     Response { c: u8, left: u16, block: u16 },
-    /// Un rapport `App` à envoyer.
+    /// One `App` report to send.
     Test,
-    /// Un rapport d'informations à envoyer (résumé, ou mémoire à une adresse).
+    /// One information report to send (summary, or memory at an address).
     Info(Option<u32>),
-    /// Commande cartouche désactivée : octets de suite encore à ignorer.
+    /// Disabled cartridge command: continuation bytes still to be ignored.
     Skip { left: u16 },
 }
 
 pub struct Engine {
     state: State,
-    /// Commandes cartouche actives (faux dans le firmware « bootstrap »).
+    /// Cartridge commands enabled (false in the "bootstrap" firmware).
     pub bus_enabled: bool,
-    /// Pause après un premier octet SPI `00`, en µs.
+    /// Pause after a first SPI byte `00`, in µs.
     pub ir_delay_us: u32,
-    /// Attentes (D0, WIP) abandonnées depuis la mise sous tension.
+    /// Waits (D0, WIP) that timed out since power-on.
     pub timeouts: u16,
 }
 
@@ -145,15 +145,15 @@ impl Engine {
         Self { state: State::Idle, bus_enabled: true, ir_delay_us: IR_DELAY_US, timeouts: 0 }
     }
 
-    /// Vrai si aucune commande ni réponse n'est en cours.
+    /// True if no command or response is in progress.
     pub fn idle(&self) -> bool {
         self.state == State::Idle
     }
 
-    /// Traite un rapport OUT de 64 octets.
+    /// Processes a 64-byte OUT report.
     pub fn on_out(&mut self, r: &Report, hw: &mut impl Hw) -> Action {
-        // Suite d'une commande sur plusieurs rapports : 64 octets bruts, même s'ils commencent
-        // par un code (comme Datel).
+        // Continuation of a multi-report command: 64 raw bytes, even if they start with a
+        // command code (like Datel).
         if let State::Command { c, sent, left, resp } = self.state {
             let n = (left as usize).min(REPORT);
             self.send_bytes(c, sent, &r[..n], hw);
@@ -165,7 +165,7 @@ impl Engine {
             self.state = if left == 0 { State::Idle } else { State::Skip { left } };
             return Action::None;
         }
-        // Rapport reçu pendant une réponse : l'hôte l'a abandonnée. On relâche le bus.
+        // Report received during a response: the host has abandoned it. Release the bus.
         self.abort(hw);
 
         let h = Header::parse(r);
@@ -203,13 +203,13 @@ impl Engine {
                     let n = first.len() as u16;
                     self.after_bytes(c, n, h.cmd_len - n, h.resp_len, hw);
                 }
-                // Autres codes : ignorés, comme chez Datel.
+                // Other codes: ignored, as in Datel's firmware.
             }
         }
         Action::None
     }
 
-    /// Prépare le prochain rapport IN. Faux s'il n'y a rien à envoyer.
+    /// Prepares the next IN report. False if there is nothing to send.
     pub fn next_in(&mut self, hw: &mut impl Hw, out: &mut Report) -> bool {
         match self.state {
             State::Test => {
@@ -250,8 +250,8 @@ impl Engine {
                     _ => out[..n].iter_mut().for_each(|b| *b = hw.spi_xfer(0xFF, false)),
                 }
                 let left = left - n as u16;
-                // Datel compte 64 par rapport, même le dernier. Seul `0x30` s'en sert (et le remet
-                // à zéro tous les 0x200) : ailleurs, le compter déborderait au-delà de 65 472.
+                // Datel counts 64 per report, even for the last one. Only `0x30` uses it (and resets it
+                // to zero every 0x200): elsewhere, counting it would overflow beyond 65,472.
                 if c == cmd::CTR_BLOCKS {
                     block += REPORT as u16;
                 }
@@ -296,7 +296,7 @@ impl Engine {
         }
         match c {
             cmd::CTR | cmd::CTR_BLOCKS => {
-                // Datel 0x08000E20 : un coup d'horloge complet, puis l'attente (CLK = 0, lecture).
+                // Datel 0x08000E20: one full clock pulse, then the wait (CLK = 0, read).
                 hw.rom_pulses(1);
                 self.wait_d0(hw);
             }

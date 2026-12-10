@@ -1,175 +1,175 @@
-# PowerSaves et puce de save DS : ce qu'on sait
+# PowerSaves and DS save chip: what we know
 
-> Journal de recherche, écrit au fil de l'eau. Les sections 1 à 6 datent d'avant la réussite : leur conclusion (cartes infrarouges inaccessibles) est **dépassée par la section 7**, où la save complète est lue.
+> Research log, written as the work progressed. Sections 1 to 6 date from before the success: their conclusion (infrared cards inaccessible) is **superseded by section 7**, where the full save is read.
 
-Recherche sur la lecture et l'écriture directes d'une cartouche Noir/Blanc avec une Datel PowerSaves.
+Research on directly reading and writing a Black/White cartridge with a Datel PowerSaves.
 
-Légende : ✅ **confirmé** (code source ou documentation lus) · ❓ **supposé** (à tester sur le matériel).
+Legend: ✅ **confirmed** (source code or documentation read) · ❓ **assumed** (to be tested on the hardware).
 
 ---
 
-## 1. La PowerSaves vue depuis le Mac
+## 1. The PowerSaves as seen from the Mac
 
-- ✅ Détectée par macOS : « 3DS Powersaves », fabricant Datel, **VID `0x1C1A`, PID `0x03D5`**, appareil HID (`AppleUserUSBHostHIDDevice`), page d'usage vendeur `0xFF00`. Relevé avec `ioreg` et `hidutil list` sur le Mac de développement (Apple Silicon).
-- ✅ hidapi (backend macOS) ouvre les appareils en **mode exclusif** par défaut (`kIOHIDOptionsTypeSeizeDevice`, `mac/hid.c` de hidapi). Réglable avec `hid_darwin_set_open_exclusive(0)`.
-- ❓ Accès sans droits root ni autorisation « Surveillance de l'entrée » : probable pour une page vendeur, mais aucun témoignage trouvé pour cet appareil sur Apple Silicon.
+- ✅ Detected by macOS: "3DS Powersaves", manufacturer Datel, **VID `0x1C1A`, PID `0x03D5`**, HID device (`AppleUserUSBHostHIDDevice`), vendor usage page `0xFF00`. Recorded with `ioreg` and `hidutil list` on the development Mac (Apple Silicon).
+- ✅ hidapi (macOS backend) opens devices in **exclusive mode** by default (`kIOHIDOptionsTypeSeizeDevice`, `mac/hid.c` in hidapi). Configurable with `hid_darwin_set_open_exclusive(0)`.
+- ❓ Access without root privileges or the "Input Monitoring" permission: likely for a vendor page, but no report was found for this device on Apple Silicon.
 
-## 2. Protocole USB (HID)
+## 2. USB protocol (HID)
 
-Source : kitlith/powerslaves @8257bac (`powerslaves.c`, `powerslaves.h`, licence MIT), recoupé avec pathawks/nabu.tools @40fac0f (`src/lib/drivers/powersave-3ds/`) et Wunkolo/PowerSaves3DS @a001aec (dissecteur Wireshark tiré de captures USB).
+Source: kitlith/powerslaves @8257bac (`powerslaves.c`, `powerslaves.h`, MIT licence), cross-checked with pathawks/nabu.tools @40fac0f (`src/lib/drivers/powersave-3ds/`) and Wunkolo/PowerSaves3DS @a001aec (Wireshark dissector derived from USB captures).
 
-- ✅ Rapport de sortie de **65 octets** :
+- ✅ **65-byte** output report:
 
-  | Octet | Contenu |
+  | Byte | Contents |
   |---|---|
-  | 0 | `0x00` (identifiant de rapport) |
-  | 1 | type de commande |
-  | 2–3 | longueur de la commande (u16, petit-boutiste) |
-  | 4–5 | longueur de la réponse attendue (u16, petit-boutiste) |
-  | 6–64 | octets de la commande (59 au maximum dans un rapport) |
+  | 0 | `0x00` (report ID) |
+  | 1 | command type |
+  | 2–3 | command length (u16, little-endian) |
+  | 4–5 | expected response length (u16, little-endian) |
+  | 6–64 | command bytes (59 at most in one report) |
 
-- ✅ Types de commande :
+- ✅ Command types:
 
-  | Code | Nom | Rôle |
+  | Code | Name | Role |
   |---|---|---|
-  | `0x02` | TEST | ping, renvoie 64 octets |
-  | `0x10` | SWITCH_MODE | début de changement de mode |
-  | `0x11` | ROM_MODE | mode cartouche (en-tête, ROM) |
-  | `0x12` | SPI_MODE | mode puce de save |
-  | `0x13` | NTR | commande cartouche DS (8 octets) |
-  | `0x14` | CTR | commande cartouche 3DS (16 octets) |
-  | `0x15` | SPI | commande brute vers la puce de save, longueur variable |
+  | `0x02` | TEST | ping, returns 64 bytes |
+  | `0x10` | SWITCH_MODE | start of a mode change |
+  | `0x11` | ROM_MODE | cartridge mode (header, ROM) |
+  | `0x12` | SPI_MODE | save chip mode |
+  | `0x13` | NTR | DS cartridge command (8 bytes) |
+  | `0x14` | CTR | 3DS cartridge command (16 bytes) |
+  | `0x15` | SPI | raw command to the save chip, variable length |
 
-- ✅ Changement de mode : `SWITCH_MODE`, puis `ROM_MODE` ou `SPI_MODE`, puis `TEST` (64 octets). Chaque changement de mode réinitialise l'état de la cartouche.
-- ✅ **Interdits** :
-  - `0x08` et `0x09` : réinitialisent le microcontrôleur de la PowerSaves et coupent l'USB ;
-  - tout rapport commençant par `99 44 46 55` : lance une **mise à jour du firmware** de la PowerSaves.
-- ✅ Les réponses arrivent en rapports d'entrée de 64 octets, environ 1 par ms, soit **~62 Ko/s**.
-  - Le firmware renvoie parfois plus d'octets que demandé, et un rapport de 64 octets après `TEST` même avec une réponse vide.
-  - Il faut **vider la file d'entrée** avant chaque commande (constaté par nabu.tools).
-- ✅ Lecture SPI : `[0x03, adr2, adr1, adr0]` avec une réponse de **32 Ko maximum par requête** (la longueur est sur 16 bits). nabu.tools lit par blocs de 4 Ko.
-- ✅ **Commande de plus de 59 octets** (ce qu'il faut pour écrire une page de 256 octets : 4 + 256 = 260 octets) : gérée par le firmware Datel v1.55 pour `0x13`, `0x14`, `0x15` et `0x30` (lu dans le désassemblage, `docs/powersaves-firmware.md` section 6.6) :
-  - le premier rapport porte l'en-tête et les 59 premiers octets ;
-  - chaque rapport suivant apporte **64 octets bruts** de commande, sans en-tête, jusqu'à la longueur annoncée ;
-  - aucun code public ne s'en sert (powerslaves n'a même pas de contrôle de borne).
-- ✅ **Le CS reste actif pendant toute une commande et retombe à la fin de chacune** (après le dernier octet de réponse, ou tout de suite si la réponse est vide). Une commande = une sélection de puce : `WREN` puis écriture se font en deux commandes, comme l'exige la FLASH. Source : même section 6.6.
-- ✅ **Aucun projet public n'écrit une save DS via la PowerSaves.** Les deux qui en parlent s'arrêtent avant :
-  - powerslaves : `savetool.c` → « UNIMPLEMENTED » ;
-  - nabu.tools : `writeSave` → « not yet implemented ».
-- ✅ Personne n'a publié de capture USB d'une écriture de save par le logiciel officiel de Datel.
+- ✅ Mode change: `SWITCH_MODE`, then `ROM_MODE` or `SPI_MODE`, then `TEST` (64 bytes). Each mode change resets the cartridge state.
+- ✅ **Forbidden**:
+  - `0x08` and `0x09`: reset the PowerSaves microcontroller and cut USB;
+  - any report starting with `99 44 46 55`: starts a **firmware update** of the PowerSaves.
+- ✅ Responses arrive in 64-byte input reports, about 1 per ms, i.e. **~62 KB/s**.
+  - The firmware sometimes returns more bytes than requested, and a 64-byte report after `TEST` even with an empty response.
+  - The **input queue must be drained** before each command (observed by nabu.tools).
+- ✅ SPI read: `[0x03, adr2, adr1, adr0]` with a response of **32 KB maximum per request** (the length is 16 bits). nabu.tools reads in 4 KB blocks.
+- ✅ **Command longer than 59 bytes** (which is what it takes to write a 256-byte page: 4 + 256 = 260 bytes): supported by the Datel v1.55 firmware for `0x13`, `0x14`, `0x15` and `0x30` (read in the disassembly, `docs/powersaves-firmware.md` section 6.6):
+  - the first report carries the header and the first 59 bytes;
+  - each following report brings **64 raw bytes** of command, with no header, up to the announced length;
+  - no public code uses this (powerslaves does not even have a bounds check).
+- ✅ **CS stays active during a whole command and is released at the end of each one** (after the last response byte, or immediately if the response is empty). One command = one chip select: `WREN` then the write are done as two commands, as the FLASH requires. Source: same section 6.6.
+- ✅ **No public project writes a DS save through the PowerSaves.** The two that mention it stop short of it:
+  - powerslaves: `savetool.c` → "UNIMPLEMENTED";
+  - nabu.tools: `writeSave` → "not yet implemented".
+- ✅ Nobody has published a USB capture of a save write by the official Datel software.
 
-## 3. La puce de save de Noir/Blanc et Noir 2/Blanc 2
+## 3. The save chip of Black/White and Black 2/White 2
 
-- ✅ Save de **512 Ko** (`0x80000`) : `SaveUtil.SIZE_G5RAW` dans PKHeX.Core, utilisé par `SAV5BW` et `SAV5B2W2`.
-- ✅ Ce sont des **cartes infrarouges (IR)**, comme HeartGold/SoulSilver :
-  - GBATEK, « Component Lists » : TWL-IRBO/IRAO, TWL-IREO/IRDO ;
-  - le circuit de « P-Letter Black » porte un microcontrôleur H8/38602 qui relaie le SPI, une porte logique sur le /CS et une FLASH SPI.
-- ✅ **Accès à la save sur carte IR** (GBATEK, « DS Cart Infrared Cartridge SPI Commands ») :
-  - chaque commande destinée à la FLASH doit être **précédée d'un octet `0x00` dans la même sélection de puce** : `00, cmd, paramètres…` ;
-  - l'octet `0x00` est envoyé à 1 MHz, suivi d'un délai d'environ 60 µs ; le reste peut aller à 4 MHz ;
-  - les autres premiers octets s'adressent au microcontrôleur IR : `01` réception IR, `02` émission IR, **`03` à `06` écriture/lecture de sa mémoire**, `08` version ;
-  - même code dans les quatre outils qui écrivent ces cartes sur console :
-    - TWLSaveTool `source/SPI.cpp` L26–40 ;
-    - Checkpoint `3ds/source/spi.cpp` L52–67 ;
-    - GodMode9 `arm9/source/gamecart/card_spi.c` L101–128 ;
+- ✅ **512 KB** save (`0x80000`): `SaveUtil.SIZE_G5RAW` in PKHeX.Core, used by `SAV5BW` and `SAV5B2W2`.
+- ✅ These are **infrared (IR) cards**, like HeartGold/SoulSilver:
+  - GBATEK, "Component Lists": TWL-IRBO/IRAO, TWL-IREO/IRDO;
+  - the "P-Letter Black" board carries an H8/38602 microcontroller that relays SPI, a logic gate on /CS and an SPI FLASH.
+- ✅ **Accessing the save on an IR card** (GBATEK, "DS Cart Infrared Cartridge SPI Commands"):
+  - each command intended for the FLASH must be **preceded by a `0x00` byte within the same chip select**: `00, cmd, parameters…`;
+  - the `0x00` byte is sent at 1 MHz, followed by a delay of about 60 µs; the rest can run at 4 MHz;
+  - the other first bytes address the IR microcontroller: `01` IR receive, `02` IR transmit, **`03` to `06` write/read of its memory**, `08` version;
+  - same code in the four tools that write these cards on console:
+    - TWLSaveTool `source/SPI.cpp` L26–40;
+    - Checkpoint `3ds/source/spi.cpp` L52–67;
+    - GodMode9 `arm9/source/gamecart/card_spi.c` L101–128;
     - nds-savegame-manager `arm9/source/auxspi_core.inc` L86–93.
-- ✅ Sans le préfixe, `0x9F` (ID JEDEC) renvoie des valeurs parasites du bus IR. GBATEK a relevé `01 F0 00` (White) et `03 F8 00` (White 2), nabu.tools `00 7F xx` via la PowerSaves.
-- ⚠️ **Règle de sécurité qui en découle** : sur une carte IR, ne **jamais** envoyer une commande de lecture `0x03` sans le préfixe. Elle serait comprise comme « écrire dans la mémoire du microcontrôleur IR ».
-- ✅ Jeu de commandes FLASH (GBATEK, datasheet ST/Micron M45PE40) :
+- ✅ Without the prefix, `0x9F` (JEDEC ID) returns spurious values from the IR bus. GBATEK recorded `01 F0 00` (White) and `03 F8 00` (White 2), nabu.tools `00 7F xx` through the PowerSaves.
+- ⚠️ **Resulting safety rule**: on an IR card, **never** send a `0x03` read command without the prefix. It would be understood as "write to the IR microcontroller's memory".
+- ✅ FLASH command set (GBATEK, ST/Micron M45PE40 datasheet):
 
-  | Code | Nom | Détail | Durée typique / max |
+  | Code | Name | Detail | Typical / max time |
   |---|---|---|---|
-  | `9F` | RDID | ID JEDEC, 3 octets | |
-  | `05` | RDSR | bit 0 = WIP (occupée), bit 1 = WEL (écriture autorisée) | |
-  | `03` | READ | adresse sur 3 octets, puis lecture continue | |
-  | `06` | WREN | autorise une écriture. WEL retombe après **chaque** écriture ou effacement | |
-  | `0A` | PW, Page Write | effacement + programmation intégrés, 1 à 256 octets | 11 / 25 ms |
-  | `02` | PP, Page Program | bits 1→0 seulement, il faut effacer avant | 1,2 / 5 ms |
-  | `DB` | PE, Page Erase | efface 256 octets | 10 / 20 ms |
-  | `D8` | SE, Sector Erase | efface 64 Ko | 1 / 5 s |
+  | `9F` | RDID | JEDEC ID, 3 bytes | |
+  | `05` | RDSR | bit 0 = WIP (busy), bit 1 = WEL (write enabled) | |
+  | `03` | READ | 3-byte address, then continuous read | |
+  | `06` | WREN | enables one write. WEL is cleared after **each** write or erase | |
+  | `0A` | PW, Page Write | built-in erase + program, 1 to 256 bytes | 11 / 25 ms |
+  | `02` | PP, Page Program | bits 1→0 only, must be erased first | 1.2 / 5 ms |
+  | `DB` | PE, Page Erase | erases 256 bytes | 10 / 20 ms |
+  | `D8` | SE, Sector Erase | erases 64 KB | 1 / 5 s |
 
-  Le M45PE40 n'a pas de `C7` (effacement complet).
-- ✅ Pages de 256 octets. Une écriture qui déborde **revient au début de la même page** : toujours écrire des pages alignées et complètes.
-- ✅ `0A` efface la page entière puis la reprogramme. Une coupure pendant l'opération peut corrompre ces 256 octets.
-- ✅ Écriture utilisée par les outils console sur ces cartes (TWLSaveTool `SPIWriteSaveData`, Checkpoint) :
-  1. `WREN` ;
-  2. attente de WEL ;
-  3. `0A` + page de 256 octets ;
-  4. attente que WIP retombe.
+  The M45PE40 has no `C7` (full erase).
+- ✅ 256-byte pages. A write that overflows **wraps to the start of the same page**: always write aligned, complete pages.
+- ✅ `0A` erases the whole page then reprograms it. A power cut during the operation can corrupt those 256 bytes.
+- ✅ Write sequence used by console tools on these cards (TWLSaveTool `SPIWriteSaveData`, Checkpoint):
+  1. `WREN`;
+  2. wait for WEL;
+  3. `0A` + 256-byte page;
+  4. wait for WIP to clear.
 
-  Aucun de ces outils ne relit la page après écriture. Défauts à ne pas reproduire :
-  - WEL n'est pas vraiment vérifié avant d'écrire ;
-  - aucun délai maximal sur l'attente de WIP ;
-  - aucune relecture.
-- ❓ **Référence exacte de la FLASH** de ces cartes et son ID JEDEC : aucune source fiable. Des forums citent une Sanyo LE25FW403A ou une ST M45PE40.
-  - Si la puce ne gère pas `0A`, il faudra passer par effacement + `02`, comme GodMode9 le fait selon le JEDEC (`card_spi.c` L71–94, L242–285).
+  None of these tools reads the page back after writing. Flaws not to reproduce:
+  - WEL is not really checked before writing;
+  - no timeout on the WIP wait;
+  - no read-back.
+- ❓ **Exact part number of the FLASH** on these cards and its JEDEC ID: no reliable source. Forums mention a Sanyo LE25FW403A or an ST M45PE40.
+  - If the chip does not support `0A`, erase + `02` will be needed, as GodMode9 does depending on the JEDEC ID (`card_spi.c` L71–94, L242–285).
 
-## 4. Ce qui bloque, en clair
+## 4. What is blocking, in plain terms
 
-Le point dur est **le préfixe `0x00` des cartes IR à travers la PowerSaves**.
+The hard part is **the `0x00` prefix of IR cards through the PowerSaves**.
 
-- nabu.tools affirme qu'on ne peut pas lire les cartes IR avec la PowerSaves (« le firmware ne pilote que CS1 », d'après une rétro-ingénierie du logiciel Datel v1.55). Cette conclusion part d'un modèle probablement faux : les cartes IR n'utilisent pas de deuxième sélection de puce, mais le préfixe `0x00`. nabu.tools ne montre aucun essai du préfixe.
-- Une anecdote de forum non vérifiée dit que le logiciel officiel affiche Noir 2 comme « indisponible ».
-- Personne n'a testé `[0x00, 0x9F]` envoyé d'un bloc par la PowerSaves. Si la puce répond avec un vrai ID JEDEC, la lecture est possible. Reste ensuite la question du délai d'environ 60 µs après le préfixe, que la PowerSaves ne sait peut-être pas faire.
+- nabu.tools claims that IR cards cannot be read with the PowerSaves ("the firmware only drives CS1", based on reverse engineering of the Datel v1.55 software). This conclusion starts from a model that is probably wrong: IR cards do not use a second chip select, but the `0x00` prefix. nabu.tools shows no attempt with the prefix.
+- An unverified forum anecdote says that the official software shows Black 2 as "unavailable".
+- Nobody has tested `[0x00, 0x9F]` sent in one go through the PowerSaves. If the chip responds with a real JEDEC ID, reading is possible. That leaves the question of the delay of about 60 µs after the prefix, which the PowerSaves may not be able to produce.
 
-## 5. Tests sur le matériel, dans l'ordre
+## 5. Hardware tests, in order
 
-Uniquement des commandes **en lecture**, jusqu'à ce que tout soit validé :
+**Read** commands only, until everything is validated:
 
-1. Ouverture HID sans root ; `TEST` ; mode ROM ; lecture de l'en-tête de la cartouche (code de jeu `IRBO`/`IRAO`/`IREO`/`IRDO`).
-2. Mode SPI : `9F` seul (on attend une valeur parasite) puis `[00, 9F]`, réponse de 3 puis 4 octets. On note à quel décalage arrive l'ID.
-3. `[00, 05]` : état au repos, `00` attendu.
-4. `[00, 03, adresse]` : lecture de la save complète **deux fois**. Les deux SHA-256 doivent être identiques, puis on compare à la save extraite par Checkpoint et on vérifie avec PKHeX.Core.
-5. Seulement si tout passe, et après accord explicite : test d'écriture sur **une seule page sans importance**, d'abord avec la save d'origine réécrite à l'identique, en suivant `docs/test-materiel.md` (à rédiger). On vérifie au passage :
-   - le CS entre `WREN` et l'écriture ;
-   - les commandes de plus de 59 octets ;
-   - le délai maximal sur WIP.
+1. HID open without root; `TEST`; ROM mode; read the cartridge header (game code `IRBO`/`IRAO`/`IREO`/`IRDO`).
+2. SPI mode: `9F` alone (a spurious value is expected) then `[00, 9F]`, with a 3-byte then 4-byte response. Note at which offset the ID arrives.
+3. `[00, 05]`: idle status, `00` expected.
+4. `[00, 03, address]`: read the full save **twice**. Both SHA-256 hashes must be identical, then compare with the save extracted by Checkpoint and check with PKHeX.Core.
+5. Only if everything passes, and after explicit agreement: write test on **a single unimportant page**, first with the original save rewritten identically, following `docs/test-materiel.md` (to be written). Along the way, check:
+   - CS between `WREN` and the write;
+   - commands longer than 59 bytes;
+   - the timeout on WIP.
 
-## 6. Résultats sur le matériel (8 décembre 2026)
+## 6. Results on the hardware (8 December 2026)
 
-Sonde en lecture seule (`crates/powersaves`, exemples `probe`, `romdiag`, `spiid`) :
+Read-only probe (`crates/powersaves`, examples `probe`, `romdiag`, `spiid`):
 
-- ✅ macOS (Apple Silicon) : la PowerSaves s'ouvre sans droits root ni autorisation, en mode non exclusif.
-- ✅ Réponse à `TEST` : `41 70 70 …` (« App »).
-- **Cartouche Pokémon Noir (FR, IRBF)** :
-  - ID de puce ROM : `C2 FF 01 C0` ;
-  - en-tête renvoyé avec un préambule : un `00` puis 64 `FF`, puis l'en-tête **décalé d'un octet**, dont les 0x40 premiers octets (titre, code de jeu) reviennent en `FF`. Le reste de l'en-tête est cohérent (tables FNT/FAT, réglages de lecture, icône) ;
-  - SPI :
-    - `9F` sans préfixe → `4F FF FF` ;
-    - `[00, 9F]` → `4F FF FF` aussi (sur 4 octets : `4F 00 00 00`) ;
+- ✅ macOS (Apple Silicon): the PowerSaves opens without root privileges or any permission, in non-exclusive mode.
+- ✅ Response to `TEST`: `41 70 70 …` ("App").
+- **Pokémon Black cartridge (FR, IRBF)**:
+  - ROM chip ID: `C2 FF 01 C0`;
+  - header returned with a preamble: one `00` then 64 `FF`, then the header **shifted by one byte**, whose first 0x40 bytes (title, game code) come back as `FF`. The rest of the header is consistent (FNT/FAT tables, read settings, icon);
+  - SPI:
+    - `9F` without prefix → `4F FF FF`;
+    - `[00, 9F]` → `4F FF FF` as well (over 4 bytes: `4F 00 00 00`);
     - `[00, 05]` → `02`.
-  - **La puce de save ne répond pas** : le préfixe infrarouge ne passe pas par la PowerSaves (probablement faute du délai après `00`). La sonde s'est arrêtée là : aucune lecture de la save.
-- **Cartouche 3DS (sans infrarouge)** :
-  - ID de puce ROM : `AE F0 C9 90` ;
-  - `9F` → `C2 22 14` (Macronix, 1 Mo), stable sur deux lectures ;
+  - **The save chip does not respond**: the infrared prefix does not get through the PowerSaves (probably for lack of the delay after `00`). The probe stopped there: no save read.
+- **3DS cartridge (no infrared)**:
+  - ROM chip ID: `AE F0 C9 90`;
+  - `9F` → `C2 22 14` (Macronix, 1 MB), stable over two reads;
   - `05` → `01`.
-  - **Le SPI de la PowerSaves fonctionne** sur une carte normale.
+  - **The PowerSaves SPI works** on a normal card.
 
-**Conclusion** : la PowerSaves ne permet pas d'accéder à la save des cartes infrarouges (Noir/Blanc, Noir 2/Blanc 2). Le projet garde Checkpoint pour la cartouche, avec récupération et dépôt automatiques des saves par FTP (ftpd sur la 3DS). Le crate `powersaves` reste en lecture seule.
+**Conclusion**: the PowerSaves does not give access to the save of infrared cards (Black/White, Black 2/White 2). The project keeps Checkpoint for the cartridge, with saves fetched and uploaded automatically over FTP (ftpd on the 3DS). The `powersaves` crate stays read-only.
 
 ## Sources
 
-- kitlith/powerslaves @8257bac (MIT) : https://github.com/kitlith/powerslaves
-- kitlith/powersaves_ntrboot (ak2itool) @e89c202 : écriture de firmware de linker via NTR, pas via SPI
-- pathawks/nabu.tools @40fac0f : `src/lib/drivers/powersave-3ds/powersave-3ds-commands.ts`, `powersave-3ds-driver.ts`
-- Wunkolo/PowerSaves3DS @a001aec : `Scripts/PowerSaves-Dissector.lua`
-- GBATEK (problemkaputt.de/gbatek.htm) : « DS Cartridge Backup », « DS Cart Infrared Cartridge SPI Commands », « Component Lists »
-- TuxSH/TWLSaveTool @7e6954f5 : `source/SPI.cpp`, `source/TWLCard.cpp`
-- FlagBrew/Checkpoint @740f221a : `3ds/source/spi.cpp`
-- d0k3/GodMode9 @a8cf4fe7 : `arm9/source/gamecart/card_spi.c`
-- nds-savegame-manager (Pokedoc ; forks AdmiralCurtiss @7e9688a9, suloku @12fba38) : `arm9/source/auxspi_core.inc`, `auxspi.cpp`
-- Datasheet ST/Micron M45PE40
-- hidapi @2df47a9 : `mac/hid.c`
-- PKHeX.Core : `SaveUtil.SIZE_G5RAW`
+- kitlith/powerslaves @8257bac (MIT): https://github.com/kitlith/powerslaves
+- kitlith/powersaves_ntrboot (ak2itool) @e89c202: writes flashcart firmware through NTR, not through SPI
+- pathawks/nabu.tools @40fac0f: `src/lib/drivers/powersave-3ds/powersave-3ds-commands.ts`, `powersave-3ds-driver.ts`
+- Wunkolo/PowerSaves3DS @a001aec: `Scripts/PowerSaves-Dissector.lua`
+- GBATEK (problemkaputt.de/gbatek.htm): "DS Cartridge Backup", "DS Cart Infrared Cartridge SPI Commands", "Component Lists"
+- TuxSH/TWLSaveTool @7e6954f5: `source/SPI.cpp`, `source/TWLCard.cpp`
+- FlagBrew/Checkpoint @740f221a: `3ds/source/spi.cpp`
+- d0k3/GodMode9 @a8cf4fe7: `arm9/source/gamecart/card_spi.c`
+- nds-savegame-manager (Pokedoc; forks AdmiralCurtiss @7e9688a9, suloku @12fba38): `arm9/source/auxspi_core.inc`, `auxspi.cpp`
+- ST/Micron M45PE40 datasheet
+- hidapi @2df47a9: `mac/hid.c`
+- PKHeX.Core: `SaveUtil.SIZE_G5RAW`
 
-## 7. Lecture d'une carte infrarouge par rembourrage (réussie)
+## 7. Reading an infrared card with padding (successful)
 
-Constaté sur le matériel (Mac Apple Silicon, PowerSaves, cartouche Pokémon Noir IRBF), décembre 2026.
+Observed on the hardware (Apple Silicon Mac, PowerSaves, Pokémon Black cartridge IRBF), December 2026.
 
-- ✅ **Rembourrage** : la puce IR consomme `00` puis relaie la suite à la FLASH après un délai (~60 µs) que la PowerSaves ne respecte pas. En intercalant des `FF` (`[00, FF × n, commande]`), une partie des commandes arrive alignée. `[00, FF, FF, 9F]` a renvoyé le vrai ID JEDEC `20 40 13` (ST M45PE40) environ une fois sur 15.
-- ✅ Les autres commandes arrivent **décalées de quelques bits** : la réponse est du bruit (surtout `00…` ou `7F FF FF…`), parfois une autre vraie zone de la save (adresse mal reçue, de façon répétable).
-- ✅ **Lecture rapide `0B`** (`[00, FF × 3, 0B, a, b, c, FF]`) : jusqu'à ~12 % des lectures exactes, sur toute leur longueur (testé jusqu'à 24 Ko).
-- ⚠️ **Fenêtres de bits** : la FLASH peut prendre n'importe quelle fenêtre de 8 bits de la commande pour un octet de commande. `03` décalé d'un bit donne `06` (Write Enable) ; un octet d'adresse `02` donne « page program ». Sans rembourrage, `00 9F` contient la fenêtre `02` et `05` la fenêtre `0A`.
-- **Verrou d'écriture** (crate `powersaves`) : une commande dont une fenêtre forme une écriture (`02`, `0A`, `DB`, `D8`, `C7`) n'est envoyée qu'après `lock_writes` (réinitialisation de la carte et 300 `04` rembourrés) et tant qu'aucune fenêtre `06` n'est partie depuis. Liste blanche : `9F`, et rembourrés `9F`, `03 a b c`, `0B a b c FF`, `04`.
-- ✅ **Save complète** (`examples/irsave.rs`) : 22 segments de 24 Ko qui se recouvrent. Phase A (verrou fermé : pas de `06`) puis phase B (pas de fenêtre d'écriture). Un segment est validé vu deux fois et identique, sur le recouvrement, à ses voisins déjà validés (ancrage) ; sinon par nette majorité. Résultat : 512 Ko en 18 min, **identiques au backup Checkpoint** (SHA-256 `bde6adcc…`).
-- Écriture : non tentée. Elle demanderait `06` puis des commandes d'écriture alignées, avec le même décalage de bits : à étudier à part, avec la règle d'or (deux lectures identiques, sauvegarde horodatée, vérification page par page, relecture complète).
+- ✅ **Padding**: the IR chip consumes `00` then relays what follows to the FLASH after a delay (~60 µs) that the PowerSaves does not respect. By inserting `FF` bytes (`[00, FF × n, command]`), some of the commands arrive aligned. `[00, FF, FF, 9F]` returned the real JEDEC ID `20 40 13` (ST M45PE40) about one time in 15.
+- ✅ The other commands arrive **shifted by a few bits**: the response is noise (mostly `00…` or `7F FF FF…`), sometimes another real area of the save (address received incorrectly, in a repeatable way).
+- ✅ **Fast read `0B`** (`[00, FF × 3, 0B, a, b, c, FF]`): up to ~12 % of reads are exact, over their whole length (tested up to 24 KB).
+- ⚠️ **Bit windows**: the FLASH can take any 8-bit window of the command as a command byte. `03` shifted by one bit gives `06` (Write Enable); an address byte `02` gives "page program". Without padding, `00 9F` contains the window `02` and `05` the window `0A`.
+- **Write lock** (`powersaves` crate): a command in which a window forms a write (`02`, `0A`, `DB`, `D8`, `C7`) is only sent after `lock_writes` (card reset and 300 padded `04`) and as long as no `06` window has been sent since. Allowlist: `9F`, and padded `9F`, `03 a b c`, `0B a b c FF`, `04`.
+- ✅ **Full save** (`examples/irsave.rs`): 22 overlapping segments of 24 KB. Phase A (lock closed: no `06`) then phase B (no write window). A segment is validated when seen twice and identical, over the overlap, to its already validated neighbours (anchoring); otherwise by clear majority. Result: 512 KB in 18 min, **identical to the Checkpoint backup** (SHA-256 `bde6adcc…`).
+- Writing: not attempted. It would require `06` then aligned write commands, with the same bit shift: to be studied separately, with the golden rule (two identical reads, timestamped backup, page-by-page verification, full read-back).

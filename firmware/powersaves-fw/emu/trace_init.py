@@ -1,4 +1,4 @@
-# Trace des accès périphériques de l'init Datel (lecture seule, émulation).
+# Trace of the peripheral accesses of the Datel init (read-only, emulation).
 import sys, struct
 from unicorn import *
 from unicorn.arm_const import *
@@ -27,7 +27,7 @@ reads = {}
 def on_read(uc, acc, addr, size, val, ud):
     pc = uc.reg_read(UC_ARM_REG_PC)
     key = (pc, addr); n = reads.get(key, 0); reads[key] = n + 1
-    # valeur réelle = dernière écrite ; si la même instruction relit en boucle (attente), on inverse
+    # actual value = last one written; if the same instruction keeps re-reading it (wait loop), invert it
     if n >= 2:
         cur = int.from_bytes(uc.mem_read(addr, size), 'little')
         uc.mem_write(addr, ((~cur) & ((1 << (8*size)) - 1)).to_bytes(size, 'little'))
@@ -45,5 +45,5 @@ print(f"SP=0x{sp:08X} reset=0x{rv:08X} stop=0x{STOP:08X}")
 try:
     uc.emu_start(rv | 1, STOP, count=int(sys.argv[3]) if len(sys.argv) > 3 else 2_000_000)
 except UcError as e:
-    print("ERREUR", e, hex(uc.reg_read(UC_ARM_REG_PC)))
-print("fin pc", hex(uc.reg_read(UC_ARM_REG_PC)))
+    print("ERROR", e, hex(uc.reg_read(UC_ARM_REG_PC)))
+print("end pc", hex(uc.reg_read(UC_ARM_REG_PC)))

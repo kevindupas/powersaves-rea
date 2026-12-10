@@ -1,12 +1,12 @@
-//! Firmware de la PowerSaves : identification, lecture d'informations (`0xE0`) et mise à jour
-//! (`99 N`). Voir `docs/powersaves-firmware.md` §4 et §7.
+//! PowerSaves firmware: identification, information readout (`0xE0`) and update (`99 N`).
+//! See `docs/powersaves-firmware.md` §4 and §7.
 //!
-//! **Hors de la liste blanche de lecture seule** : ce module a son propre chemin d'envoi, limité à
-//! trois commandes (`TEST`, `0xE0`, `99`). Aucune commande cartouche ne passe par ici, et le verrou
-//! d'écriture de la cartouche n'est pas concerné.
+//! **Outside the read-only whitelist**: this module has its own send path, limited to three
+//! commands (`TEST`, `0xE0`, `99`). No cartridge command goes through here, and the cartridge
+//! write lock is not involved.
 //!
-//! `99 N` **efface toute la flash** de la PowerSaves. [`flash`] ne part qu'avec une [`Confirm`],
-//! qui ne se construit qu'à partir du texte tapé par l'utilisateur, lié au SHA-256 de l'image.
+//! `99 N` **erases the entire flash** of the PowerSaves. [`flash`] only starts with a [`Confirm`],
+//! which can only be built from the text typed by the user, tied to the SHA-256 of the image.
 
 use crate::{OUT_REPORT, PowerSaves, Transport};
 use ps_proto::engine::{self, INFO_MAGIC};
@@ -15,62 +15,62 @@ use ps_proto::update::{self, FLASH_BASE, PACKET, PAGE};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-/// Délai de réponse à `TEST` et à `0xE0` (notre firmware répond en quelques ms).
+/// Response timeout for `TEST` and `0xE0` (our firmware replies within a few ms).
 const REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Délai au-delà duquel on conclut que `0xE0` est ignoré (firmware Datel).
+/// Timeout after which we conclude that `0xE0` is ignored (Datel firmware).
 const INFO_TIMEOUT: Duration = Duration::from_millis(400);
-/// Pause après `99 N`, le temps de l'effacement (MER Datel : 20 à 40 ms ; le nôtre, avec ses
-/// réessais, davantage). Datel comme nous réarment l'endpoint OUT avant d'effacer : le premier
-/// paquet est accepté tout de suite, les suivants attendent (NAK) sans se perdre.
+/// Pause after `99 N`, to allow for the erase (Datel MER: 20 to 40 ms; ours, with its retries,
+/// longer). Both Datel and our firmware re-arm the OUT endpoint before erasing: the first packet
+/// is accepted right away, the following ones wait (NAK) without getting lost.
 const ERASE_PAUSE: Duration = Duration::from_millis(200);
-/// Silence exigé de la PowerSaves juste avant `99` : le chargeur Datel se bloque à jamais si un
-/// transfert IN ou de contrôle se termine pendant la réception (boucle 0x2000031C, doc §4).
+/// Silence required from the PowerSaves right before `99`: the Datel loader hangs forever if an
+/// IN or control transfer completes during reception (loop at 0x2000031C, doc §4).
 const QUIET: Duration = Duration::from_millis(100);
-/// SHA-256 du firmware Datel v1.55 (fichier `fw.bin` réextrait, doc §2) : seule image dont on
-/// attend qu'elle tourne sous forme « Datel » après envoi.
+/// SHA-256 of the Datel v1.55 firmware (re-extracted `fw.bin` file, doc §2): the only image
+/// expected to run as "Datel" after being sent.
 pub const DATEL_V155_SHA256: &str = "17b24cbf16a016d794c47aca462c8b7257520619ea4c9ec39070a1d88ddc357c";
-/// Octets de mémoire lus par réponse à `0xE0` (octets 8 à 63).
+/// Memory bytes read per `0xE0` response (bytes 8 to 63).
 const INFO_CHUNK: usize = 56;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Usb(#[from] crate::Error),
-    #[error("image refusée : {0}")]
+    #[error("image rejected: {0}")]
     Image(String),
-    #[error("la PowerSaves ne répond pas « App » à TEST : {0}")]
+    #[error("the PowerSaves does not reply \"App\" to TEST: {0}")]
     NotReady(String),
-    #[error("réponse inattendue à 0xE0 : {0:02X?}")]
+    #[error("unexpected response to 0xE0: {0:02X?}")]
     BadInfo(Vec<u8>),
-    #[error("cette lecture demande le firmware open source (le firmware Datel ignore 0xE0)")]
+    #[error("this read requires the open source firmware (the Datel firmware ignores 0xE0)")]
     NotOurs,
-    #[error("zone non lisible par 0xE0 : {addr:#010X} + {len} octets")]
+    #[error("region not readable through 0xE0: {addr:#010X} + {len} bytes")]
     NotReadable { addr: u32, len: usize },
-    #[error("confirmation invalide : il faut taper exactement « {expected} »")]
+    #[error("invalid confirmation: you must type exactly \"{expected}\"")]
     BadConfirmation { expected: String },
-    #[error("la confirmation porte sur une autre image")]
+    #[error("the confirmation is for a different image")]
     WrongImage,
-    #[error("relecture différente de l'image à {addr:#010X}")]
+    #[error("readback differs from the image at {addr:#010X}")]
     Verify { addr: u32 },
     #[error(
-        "la PowerSaves n'est pas revenue après la mise à jour. Ne pas la débrancher tout de suite. \
-         Si un appareil USB 0483:DF11 (« STM32 BOOTLOADER ») est apparu, c'est le chargeur ST : \
-         récupération par dfu-util (doc firmware §7.4)"
+        "the PowerSaves did not come back after the update. Do not unplug it right away. \
+         If a USB device 0483:DF11 (\"STM32 BOOTLOADER\") has appeared, it is the ST bootloader: \
+         recover with dfu-util (firmware doc §7.4)"
     )]
     NoReturn,
-    #[error("après la mise à jour, firmware {got} au lieu de {expected}")]
+    #[error("after the update, found {got} firmware instead of {expected}")]
     Unexpected { expected: &'static str, got: &'static str },
-    #[error("le firmware de la PowerSaves a changé depuis l'affichage : rien n'a été envoyé")]
+    #[error("the PowerSaves firmware has changed since it was displayed: nothing was sent")]
     Changed,
-    #[error("remplacer le firmware Datel demande le SHA-256 attendu de l'image (noté après emu/check.sh)")]
+    #[error("replacing the Datel firmware requires the expected SHA-256 of the image (noted after emu/check.sh)")]
     NeedsExpectedSha,
-    #[error("image sans sceau valide (SEAL + CRC32 en fin d'image) : notre firmware s'effacerait au démarrage. Utiliser l'image produite par emu/check.sh")]
+    #[error("image without a valid seal (SEAL + CRC32 at the end of the image): our firmware would erase itself at boot. Use the image produced by emu/check.sh")]
     NotSealed,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Image de firmware prête à envoyer : complétée par des `FF` jusqu'à N × 1024 octets.
+/// Firmware image ready to send: filled with `FF` up to N × 1024 bytes.
 #[derive(Clone, Debug)]
 pub struct Image {
     data: Vec<u8>,
@@ -80,24 +80,24 @@ pub struct Image {
 }
 
 impl Image {
-    /// Contrôle l'image (1 octet à 32 Ko, vecteurs plausibles, comme le fait le firmware avant
-    /// d'écrire le mot 0) et la complète.
+    /// Checks the image (1 byte to 32 KB, plausible vectors, as the firmware does before writing
+    /// word 0) and fills it up.
     pub fn parse(raw: &[u8]) -> Result<Self> {
         if raw.is_empty() {
-            return Err(Error::Image("vide".into()));
+            return Err(Error::Image("empty".into()));
         }
         if raw.len() > update::FLASH_SIZE as usize {
-            return Err(Error::Image(format!("{} octets, plus que les 32 Ko de flash", raw.len())));
+            return Err(Error::Image(format!("{} bytes, more than the 32 KB of flash", raw.len())));
         }
         let kb = raw.len().div_ceil(PAGE);
         let mut data = raw.to_vec();
         data.resize(kb * PAGE, 0xFF);
         let w = |i: usize| u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
-        // Vecteurs dans le fichier lui-même, pas dans le remplissage FF.
+        // Vectors within the file itself, not in the FF fill.
         let end = FLASH_BASE + raw.len() as u32;
         update::check_vectors(&[w(0), w(1), w(2), w(3)], end).map_err(|_| {
             Error::Image(format!(
-                "table des vecteurs invalide (pile {:#010X}, reset {:#010X}) : ce n'est pas un firmware pour cette puce",
+                "invalid vector table (stack {:#010X}, reset {:#010X}): this is not a firmware for this chip",
                 w(0),
                 w(1)
             ))
@@ -106,59 +106,59 @@ impl Image {
         Ok(Self { data, raw_len: raw.len(), sha256, sealed: ps_proto::seal::verify(raw) })
     }
 
-    /// N, en Ko.
+    /// N, in KB.
     pub fn kb(&self) -> u8 {
         (self.data.len() / PAGE) as u8
     }
 
-    /// Image complétée (N × 1024 octets).
+    /// Filled image (N × 1024 bytes).
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }
 
-    /// Taille du fichier d'origine.
+    /// Size of the original file.
     pub fn raw_len(&self) -> usize {
         self.raw_len
     }
 
-    /// SHA-256 du fichier d'origine, en hexadécimal.
+    /// SHA-256 of the original file, in hexadecimal.
     pub fn sha256_hex(&self) -> String {
         self.sha256.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Sceau de fin valide (`ps_proto::seal`), exigé pour notre firmware.
+    /// Valid trailing seal (`ps_proto::seal`), required for our firmware.
     pub fn sealed(&self) -> bool {
         self.sealed
     }
 
-    /// Firmware Datel v1.55 (retour au firmware d'origine).
+    /// Datel v1.55 firmware (return to the original firmware).
     pub fn is_datel_v155(&self) -> bool {
         self.sha256_hex() == DATEL_V155_SHA256
     }
 
-    /// Firmware attendu une fois l'image en place.
+    /// Firmware expected once the image is in place.
     fn expected(&self) -> &'static str {
         if self.is_datel_v155() { "Datel" } else { "open source" }
     }
 
-    /// Texte à taper pour confirmer l'envoi de cette image.
+    /// Text to type to confirm sending this image.
     pub fn confirmation_phrase(&self) -> String {
-        format!("FLASHER {}", &self.sha256_hex()[..8])
+        format!("FLASH {}", &self.sha256_hex()[..8])
     }
 }
 
-/// Confirmation explicite de l'utilisateur pour une image donnée. Consommée par [`flash`].
+/// Explicit user confirmation for a given image. Consumed by [`flash`].
 #[derive(Debug)]
 pub struct Confirm {
     sha256: [u8; 32],
-    /// SHA-256 complet attendu, fourni à part (obligatoire pour remplacer le firmware Datel).
+    /// Full expected SHA-256, provided separately (mandatory to replace the Datel firmware).
     sha_checked: bool,
 }
 
 impl Confirm {
-    /// `typed` : ce que l'utilisateur a tapé. Doit valoir exactement
-    /// [`Image::confirmation_phrase`] (espaces de début et de fin ignorés). `expected_sha` :
-    /// SHA-256 complet attendu de l'image, s'il est fourni (sinon, pas de remplacement de Datel).
+    /// `typed`: what the user typed. Must be exactly [`Image::confirmation_phrase`] (leading and
+    /// trailing whitespace ignored). `expected_sha`: full expected SHA-256 of the image, if provided
+    /// (otherwise, Datel cannot be replaced).
     pub fn from_typed(typed: &str, image: &Image, expected_sha: Option<&str>) -> Result<Self> {
         let expected = image.confirmation_phrase();
         if typed.trim() != expected {
@@ -173,26 +173,26 @@ impl Confirm {
     }
 }
 
-/// Firmware présent dans la PowerSaves.
+/// Firmware present in the PowerSaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Firmware {
-    /// Répond à `TEST` mais ignore `0xE0` : firmware Datel (sans filet de secours).
+    /// Replies to `TEST` but ignores `0xE0`: Datel firmware (no safety net).
     Datel,
     /// Firmware open source.
     Ours(Info),
 }
 
-/// Réponse de notre firmware à `0xE0` sans argument (disposition : `firmware/powersaves-fw/src/board.rs`).
+/// Our firmware's response to `0xE0` without argument (layout: `firmware/powersaves-fw/src/board.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info {
     pub proto: u8,
-    /// Attentes cartouche abandonnées depuis la mise sous tension.
+    /// Cartridge waits abandoned since power-on.
     pub timeouts: u16,
     pub bus_enabled: bool,
     pub obr: u32,
     pub wrpr: u32,
     pub bootloader_id: u8,
-    /// RCC_CSR >> 24 au dernier démarrage.
+    /// RCC_CSR >> 24 at the last boot.
     pub reset_flags: u8,
     pub failures: u8,
     pub kind: u8,
@@ -224,7 +224,7 @@ impl Info {
         })
     }
 
-    /// Niveau de protection en lecture (0, 1 ou 2), RM0091 §3.5.7.
+    /// Read protection level (0, 1 or 2), RM0091 §3.5.7.
     pub fn rdp_level(&self) -> u8 {
         match (self.obr >> 1) & 0b11 {
             0b00 => 0,
@@ -233,12 +233,12 @@ impl Info {
         }
     }
 
-    /// Contrôle de parité de la RAM actif (filet automatique hors service).
+    /// RAM parity check enabled (automatic safety net out of service).
     pub fn ram_parity_on(&self) -> bool {
         ps_proto::boot::ram_parity_on(self.obr)
     }
 
-    /// Le filet effacerait la page 0 (chargeur ST a priori utilisable).
+    /// The safety net would erase page 0 (ST bootloader presumably usable).
     pub fn net_allowed(&self) -> bool {
         ps_proto::boot::net_allowed(self.obr, self.bootloader_id)
     }
@@ -261,24 +261,24 @@ impl<T: Transport> PowerSaves<T> {
         self.fw_quiet(Duration::from_millis(5))
     }
 
-    /// Vide la file IN jusqu'à un silence de `d`.
+    /// Drains the IN queue until there is a silence of `d`.
     fn fw_quiet(&mut self, d: Duration) -> Result<()> {
         while self.fw_read(d)?.is_some() {}
         Ok(())
     }
 
-    /// `TEST` doit répondre « App » : appareil présent et au repos.
+    /// `TEST` must reply "App": device present and idle.
     fn fw_test(&mut self) -> Result<()> {
         self.fw_drain()?;
         self.fw_write(&report::build(cmd::TEST, &[], 0x40))?;
         match self.fw_read(REPLY_TIMEOUT)? {
             Some(r) if &r[..3] == b"App" => Ok(()),
             Some(r) => Err(Error::NotReady(format!("{:02X?}", &r[..8]))),
-            None => Err(Error::NotReady("pas de réponse".into())),
+            None => Err(Error::NotReady("no response".into())),
         }
     }
 
-    /// `0xE0`, avec ou sans adresse. `None` : pas de réponse (firmware Datel).
+    /// `0xE0`, with or without an address. `None`: no response (Datel firmware).
     fn fw_info(&mut self, addr: Option<u32>, timeout: Duration) -> Result<Option<[u8; 64]>> {
         self.fw_drain()?;
         let a = addr.map(u32::to_le_bytes);
@@ -292,12 +292,12 @@ impl<T: Transport> PowerSaves<T> {
         Ok(r)
     }
 
-    /// Quel firmware tourne ? Lecture seule.
+    /// Which firmware is running? Read-only.
     pub fn firmware(&mut self) -> Result<Firmware> {
         self.fw_test()?;
         match self.fw_info(None, INFO_TIMEOUT)? {
             None => {
-                // Datel ignore 0xE0 sans répondre : on revérifie qu'il est toujours là.
+                // Datel ignores 0xE0 without replying: check again that it is still there.
                 self.fw_test()?;
                 Ok(Firmware::Datel)
             }
@@ -305,8 +305,8 @@ impl<T: Transport> PowerSaves<T> {
         }
     }
 
-    /// Lit `len` octets de mémoire par `0xE0` (flash, mémoire système ; firmware open source
-    /// seulement). Lecture seule.
+    /// Reads `len` bytes of memory through `0xE0` (flash, system memory; open source firmware
+    /// only). Read-only.
     pub fn read_memory(&mut self, addr: u32, len: usize, mut progress: impl FnMut(usize)) -> Result<Vec<u8>> {
         let region = engine::READABLE
             .iter()
@@ -316,7 +316,7 @@ impl<T: Transport> PowerSaves<T> {
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
             let want = addr + out.len() as u32;
-            // Le firmware lit toujours 56 octets : en fin de zone, on recule le début.
+            // The firmware always reads 56 bytes: at the end of a region, move the start back.
             let at = want.min(region.1 - INFO_CHUNK as u32);
             let r = match self.fw_info(Some(at), REPLY_TIMEOUT)? {
                 Some(r) => r,
@@ -333,20 +333,20 @@ impl<T: Transport> PowerSaves<T> {
         Ok(out)
     }
 
-    /// Mémoire système entière (chargeur ST, UID, option bytes), pour identifier la version du
-    /// chargeur ST avant de compter sur son DFU (doc firmware §7.4).
+    /// Entire system memory (ST bootloader, UID, option bytes), to identify the ST bootloader
+    /// version before relying on its DFU (firmware doc §7.4).
     pub fn dump_system_memory(&mut self, progress: impl FnMut(usize)) -> Result<Vec<u8>> {
         let (s, e) = engine::READABLE[1];
         self.read_memory(s, (e - s) as usize, progress)
     }
 }
 
-/// Envoie l'image par `99 N`. **Efface toute la flash de la PowerSaves.**
+/// Sends the image with `99 N`. **Erases the entire flash of the PowerSaves.**
 ///
-/// Avant : `TEST` doit répondre « App », le firmware est identifié et doit être celui que
-/// l'utilisateur a vu (`shown`) ; remplacer Datel exige une confirmation avec SHA-256 complet.
-/// Puis silence de 100 ms. Après le dernier paquet, la PowerSaves redémarre seule : [`reopen`],
-/// puis [`verify`]. Ouvrir la PowerSaves en exclusivité ([`PowerSaves::open_exclusive`]).
+/// Before: `TEST` must reply "App", the firmware is identified and must be the one the user saw
+/// (`shown`); replacing Datel requires a confirmation with the full SHA-256.
+/// Then 100 ms of silence. After the last packet, the PowerSaves reboots on its own: [`reopen`],
+/// then [`verify`]. Open the PowerSaves exclusively ([`PowerSaves::open_exclusive`]).
 pub fn flash<T: Transport>(
     ps: &mut PowerSaves<T>,
     image: &Image,
@@ -368,7 +368,7 @@ pub fn flash<T: Transport>(
         return Err(Error::NeedsExpectedSha);
     }
     ps.fw_quiet(QUIET)?;
-    // Pas d'en-tête de longueur : l'octet 1 est N (format Datel, doc §4).
+    // No length header: byte 1 is N (Datel format, doc §4).
     let mut r = [0u8; 64];
     r[0] = cmd::UPDATE;
     r[1] = image.kb();
@@ -376,28 +376,28 @@ pub fn flash<T: Transport>(
     std::thread::sleep(ERASE_PAUSE);
     let packets: Vec<&[u8]> = image.data.chunks(PACKET).collect();
     for (i, p) in packets.iter().enumerate() {
-        ps.fw_write((*p).try_into().expect("image multiple de 64"))?;
+        ps.fw_write((*p).try_into().expect("image is a multiple of 64"))?;
         progress(i + 1, packets.len());
     }
     Ok(())
 }
 
-/// Pause entre deux paquets d'une reprise : le chargeur Datel programme chaque paquet (64 octets,
-/// ~2 ms) avant de réarmer l'endpoint.
+/// Pause between two packets when resuming: the Datel loader programs each packet (64 bytes,
+/// ~2 ms) before re-arming the endpoint.
 const RESUME_PACE: Duration = Duration::from_millis(5);
-/// Essais par paquet en reprise, et pause entre deux essais.
+/// Attempts per packet when resuming, and pause between two attempts.
 const RESUME_TRIES: usize = 5;
 const RESUME_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
-/// Reprise d'un envoi interrompu **depuis le chargeur Datel** (doc firmware §7.6) : le chargeur
-/// attend les paquets sans délai maximal et écrit chacun à la suite du précédent. N'envoie que les
-/// paquets `from..=total` (numérotés à partir de 1, comme la progression de [`flash`]), rien
-/// d'autre : ni `TEST`, ni `99`, qui seraient pris pour des données et écrits en flash.
+/// Resumes an interrupted transfer **from the Datel loader** (firmware doc §7.6): the loader
+/// waits for packets with no timeout and writes each one right after the previous one. Only sends
+/// packets `from..=total` (numbered from 1, like the progress of [`flash`]), nothing else: neither
+/// `TEST` nor `99`, which would be taken for data and written to flash.
 ///
-/// Un paquet refusé par l'USB est renvoyé (jusqu'à [`RESUME_TRIES`] fois). S'il était en fait
-/// arrivé, l'image serait décalée : la CRC du sceau ne correspondrait pas et `__pre_init`
-/// effacerait la page 0 au démarrage (chargeur ST), comme pour un envoi coupé. Renvoie le nombre
-/// de renvois.
+/// A packet refused by USB is sent again (up to [`RESUME_TRIES`] times). If it had in fact
+/// arrived, the image would be shifted: the CRC of the seal would not match and `__pre_init`
+/// would erase page 0 at boot (ST bootloader), as for a cut transfer. Returns the number of
+/// resends.
 pub fn resume_datel<T: Transport>(
     ps: &mut PowerSaves<T>,
     image: &Image,
@@ -412,13 +412,13 @@ pub fn resume_datel<T: Transport>(
         return Err(Error::NotSealed);
     }
     let packets: Vec<&[u8]> = image.data.chunks(PACKET).collect();
-    // Le chemin critique (vecteurs, __pre_init, filet) tient dans les 9 premiers paquets.
+    // The critical path (vectors, __pre_init, safety net) fits in the first 9 packets.
     if !(10..=packets.len()).contains(&from) {
-        return Err(Error::Image(format!("reprise au paquet {from} : doit être entre 10 et {}", packets.len())));
+        return Err(Error::Image(format!("resume at packet {from}: must be between 10 and {}", packets.len())));
     }
     let mut retries = 0;
     for (i, p) in packets.iter().enumerate().skip(from - 1) {
-        let r: &[u8; 64] = (*p).try_into().expect("image multiple de 64");
+        let r: &[u8; 64] = (*p).try_into().expect("image is a multiple of 64");
         let mut tries = 1;
         while let Err(e) = ps.fw_write(r) {
             if tries >= RESUME_TRIES {
@@ -434,9 +434,9 @@ pub fn resume_datel<T: Transport>(
     Ok(retries)
 }
 
-/// Après [`flash`] et [`reopen`] : `TEST` → « App » (3 essais : juste après l'énumération, le
-/// premier peut se perdre), le firmware doit être celui de l'image (Datel seulement pour l'image
-/// Datel v1.55), puis, pour notre firmware, relecture de la flash entière comparée à l'image.
+/// After [`flash`] and [`reopen`]: `TEST` → "App" (3 attempts: right after enumeration, the first
+/// one may get lost), the firmware must be that of the image (Datel only for the Datel v1.55
+/// image), then, for our firmware, readback of the entire flash compared with the image.
 pub fn verify<T: Transport>(ps: &mut PowerSaves<T>, image: &Image, progress: impl FnMut(usize)) -> Result<Firmware> {
     let mut fw = ps.firmware();
     for _ in 0..2 {
@@ -463,9 +463,9 @@ pub fn verify<T: Transport>(ps: &mut PowerSaves<T>, image: &Image, progress: imp
     Ok(fw)
 }
 
-/// Rouvre la PowerSaves (en exclusivité) après une mise à jour. Rend aussi `true` si elle a été
-/// vue disparaître de l'USB (redémarrage constaté). Sinon (débranchement trop bref pour être vu,
-/// ou `99` pas pris), c'est [`verify`] qui tranche : il exige le firmware de l'image.
+/// Reopens the PowerSaves (exclusively) after an update. Also returns `true` if it was seen
+/// disappearing from USB (reboot observed). Otherwise (disconnection too brief to be seen, or `99`
+/// not taken), [`verify`] decides: it requires the firmware of the image.
 pub fn reopen(timeout: Duration) -> Result<(PowerSaves<crate::HidTransport>, bool)> {
     let t0 = std::time::Instant::now();
     let mut gone = false;

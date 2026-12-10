@@ -1,5 +1,6 @@
-//! Expérience « rembourrage » (lecture seule) : `[00, FF × n, 9F]` pour n = 0 à 48.
-//! Si la puce IR jette les octets reçus pendant son délai après `00`, un n donne le vrai ID JEDEC.
+//! "Padding" experiment (read-only): `[00, FF × n, 9F]` for n = 0 to 48.
+//! If the IR chip discards the bytes received during its delay after `00`, some n gives the real
+//! JEDEC ID.
 //!
 //! cargo run --example padprobe
 
@@ -19,9 +20,9 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut ps = PowerSaves::open()?;
     let t = ps.mode(Mode::Spi)?;
-    println!("Mode SPI : TEST → {}", hex(&t[..8]));
+    println!("SPI mode: TEST → {}", hex(&t[..8]));
     let bare = ps.spi(&[0x9F], 3)?;
-    println!("Référence sans préfixe : {}", hex(&bare));
+    println!("Reference without prefix: {}", hex(&bare));
     for n in 0..=MAX_PADDING {
         let cmd = [vec![0x00], vec![0xFF; n], vec![0x9F]].concat();
         let a = ps.spi(&cmd, 4)?;
@@ -29,10 +30,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let id = &a[..3];
         let plausible = id != [0, 0, 0] && id != [0xFF; 3] && id != &bare[..];
         println!(
-            "n = {n:2} : {}  {}{}",
+            "n = {n:2}: {}  {}{}",
             hex(&a),
-            if a == b { "stable" } else { "instable" },
-            if plausible { "  ← candidat" } else { "" }
+            if a == b { "stable" } else { "unstable" },
+            if plausible { "  ← candidate" } else { "" }
         );
     }
     Ok(())

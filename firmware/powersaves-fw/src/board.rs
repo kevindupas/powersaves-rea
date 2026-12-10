@@ -1,15 +1,15 @@
-//! Matériel vu par `ps_proto::engine`. Firmware « bootstrap » : commandes cartouche désactivées
-//! (`Engine::bus_enabled = false`), les accès bus ne sont donc jamais appelés ; seules les
-//! informations et la lecture mémoire servent.
+//! Hardware as seen by `ps_proto::engine`. "Bootstrap" firmware: cartridge commands disabled
+//! (`Engine::bus_enabled = false`), so the bus accesses are never called; only the information and
+//! the memory read are used.
 
 use crate::boot;
 use crate::reg::{self, flash, sys};
 use core::sync::atomic::Ordering;
 use ps_proto::engine::Hw;
 
-/// Version de ce firmware (octets 20–21 de la réponse à `0xE0`).
+/// Version of this firmware (bytes 20–21 of the response to `0xE0`).
 pub const FW_VERSION: u16 = 0x0001;
-/// 0 = bootstrap (sans cartouche).
+/// 0 = bootstrap (no cartridge).
 pub const FW_KIND: u8 = 0;
 
 pub struct Board;
@@ -34,12 +34,12 @@ impl Hw for Board {
     }
     fn delay_us(&mut self, _: u32) {}
 
-    /// Octets 8 à 63 de la réponse à `0xE0` (indices relatifs ci-dessous) :
-    /// - 0–3 FLASH_OBR, 4–7 FLASH_WRPR ;
-    /// - 8 identifiant du chargeur ST (0x1FFFF6A6), 9 drapeaux du dernier reset (RCC_CSR >> 24),
-    ///   10 échecs de démarrage mémorisés, 11 type de firmware ;
-    /// - 12–13 version du firmware (LE), 14–25 UID ;
-    /// - 26–29 DBGMCU_IDCODE (identifiant et révision de la puce).
+    /// Bytes 8 to 63 of the response to `0xE0` (relative indices below):
+    /// - 0–3 FLASH_OBR, 4–7 FLASH_WRPR;
+    /// - 8 ST bootloader ID (0x1FFFF6A6), 9 flags of the last reset (RCC_CSR >> 24),
+    ///   10 stored boot failures, 11 firmware kind;
+    /// - 12–13 firmware version (LE), 14–25 UID;
+    /// - 26–29 DBGMCU_IDCODE (chip ID and revision).
     fn info(&mut self, out: &mut [u8]) {
         out[0..4].copy_from_slice(&reg::rd(flash::OBR).to_le_bytes());
         out[4..8].copy_from_slice(&reg::rd(flash::WRPR).to_le_bytes());

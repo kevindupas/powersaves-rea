@@ -2,19 +2,19 @@
 name = "powersaves-fw"
 version = "0.1.0"
 edition = "2024"
-description = "Firmware open source de la Datel PowerSaves (STM32F042F6P6)"
+description = "Open source firmware for the Datel PowerSaves (STM32F042F6P6)"
 publish = false
 
 [dependencies]
 ps-proto = { path = "../../crates/ps-proto" }
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
-cortex-m-rt = "=0.7.7"  # __pre_init (early.rs) dépend de son Reset
+cortex-m-rt = "=0.7.7"  # __pre_init (early.rs) depends on its Reset
 stm32-usbd = "0.8.0"
-usb-device = "=0.3.3"  # même version que ../hosttest (descripteurs testés)
+usb-device = "=0.3.3"  # same version as ../hosttest (descriptors tested)
 
 [features]
-# Variantes pour l'émulation seulement (jamais envoyées à la carte) : lancent directement la
-# mise à jour de 12 Ko ou le filet juste après l'init.
+# Variants for emulation only (never sent to the board): directly run the 12 KB update or the
+# safety net right after init.
 emu-update = []
 emu-net = []
 

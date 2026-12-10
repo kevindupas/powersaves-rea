@@ -1,4 +1,4 @@
-// Rend memory.x visible à l'éditeur de liens (link.x de cortex-m-rt l'inclut).
+// Makes memory.x visible to the linker (cortex-m-rt's link.x includes it).
 use std::{env, fs, path::PathBuf};
 
 fn main() {

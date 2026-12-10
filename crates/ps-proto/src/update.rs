@@ -1,85 +1,85 @@
-//! Mise à jour du firmware par `99 N` (doc firmware, sections 4 et 7.3).
+//! Firmware update through `99 N` (firmware doc, sections 4 and 7.3).
 //!
-//! Même protocole que Datel côté hôte : `99 N`, puis N Ko d'image en paquets de 64 octets, dans
-//! l'ordre. Différence : le premier mot de l'image (pointeur de pile initial, à 0x08000000) est
-//! gardé en RAM et programmé en tout dernier, après relecture de tout le reste. Tant qu'il vaut
-//! `FFFFFFFF`, l'« empty check » du STM32F04x fait démarrer le chargeur ST au prochain chargement
-//! des option bytes (RM0091 §2.5) : une mise à jour coupée reste récupérable par DFU USB.
+//! Same protocol as Datel on the host side: `99 N`, then N KB of image in 64-byte packets, in
+//! order. Difference: the first word of the image (initial stack pointer, at 0x08000000) is kept in
+//! RAM and programmed last of all, after reading back everything else. As long as it is
+//! `FFFFFFFF`, the STM32F04x "empty check" starts the ST bootloader at the next option byte
+//! loading (RM0091 §2.5): an interrupted update remains recoverable through USB DFU.
 //!
-//! Risques résiduels, impossibles à supprimer sur STM32F0 :
-//! - le mot 0 se programme en deux demi-mots : une coupure entre les deux (fenêtre d'environ
-//!   50 µs) laisse un mot ni vide ni valide ;
-//! - un effacement global (MER) coupé laisse un contenu indéterminé.
+//! Residual risks, impossible to eliminate on STM32F0:
+//! - word 0 is programmed as two half-words: a power loss between the two (a window of about
+//!   50 µs) leaves a word that is neither blank nor valid;
+//! - an interrupted mass erase (MER) leaves undetermined contents.
 //!
-//! Obligations du firmware qui utilise ce module :
-//! - exécuter tout le chemin de mise à jour depuis la RAM : construire l'[`Updater`] avant
-//!   [`Updater::erase`], ne rien appeler en flash ensuite (ni `memcpy`, ni panique) ;
-//! - après une erreur comme après un succès, redémarrer par `OBL_LAUNCH` (rechargement des option
-//!   bytes, donc de l'empty check), jamais par un simple reset NVIC ;
-//! - abandonner (même sortie) si aucun paquet n'arrive pendant quelques secondes ;
-//! - refuser un paquet de moins de 64 octets (erreur, même sortie).
+//! Obligations of the firmware using this module:
+//! - run the whole update path from RAM: build the [`Updater`] before [`Updater::erase`], and
+//!   call nothing in flash afterwards (neither `memcpy` nor a panic);
+//! - after an error as well as after a success, restart through `OBL_LAUNCH` (reloads the option
+//!   bytes, hence the empty check), never through a plain NVIC reset;
+//! - abort (same exit) if no packet arrives for a few seconds;
+//! - reject a packet shorter than 64 bytes (error, same exit).
 
-/// Début de la flash.
+/// Start of the flash.
 pub const FLASH_BASE: u32 = 0x0800_0000;
-/// Taille de la flash du STM32F042x6.
+/// Flash size of the STM32F042x6.
 pub const FLASH_SIZE: u32 = 32 * 1024;
-/// Taille d'une page (STM32F042 : 1 Ko).
+/// Page size (STM32F042: 1 KB).
 pub const PAGE: usize = 1024;
-/// Taille d'un paquet USB de l'image.
+/// Size of a USB packet of the image.
 pub const PACKET: usize = 64;
-/// RAM du STM32F042x6 : 6 Ko.
+/// RAM of the STM32F042x6: 6 KB.
 pub const RAM_BASE: u32 = 0x2000_0000;
 pub const RAM_END: u32 = RAM_BASE + 6 * 1024;
-/// Taille de la table des vecteurs vérifiée (pile, reset, NMI, HardFault).
+/// Size of the vector table that is checked (stack, reset, NMI, HardFault).
 const VECTORS_CHECKED: u32 = 4;
-/// Tentatives d'effacement avant abandon.
+/// Erase attempts before giving up.
 pub const ERASE_TRIES: u8 = 4;
 const BLANK: u32 = 0xFFFF_FFFF;
 
-/// Accès à la flash, fourni par le firmware (fonctions exécutées depuis la RAM).
+/// Flash access, provided by the firmware (functions executed from RAM).
 ///
-/// Sémantique attendue (STM32F0, RM0091 §3) : l'effacement met tout à `FF` ; on programme par
-/// demi-mots, et programmer un demi-mot non vide est une erreur (PGERR).
+/// Expected semantics (STM32F0, RM0091 §3): erasing sets everything to `FF`; programming is done by
+/// half-words, and programming a non-blank half-word is an error (PGERR).
 pub trait Flash {
-    /// Déverrouille la flash (clés KEYR).
+    /// Unlocks the flash (KEYR keys).
     fn unlock(&mut self);
-    /// Efface toute la flash (MER).
+    /// Erases the whole flash (MER).
     fn erase_all(&mut self) -> Result<(), Error>;
-    /// Efface une page de 1 Ko.
+    /// Erases a 1 KB page.
     fn erase_page(&mut self, addr: u32) -> Result<(), Error>;
-    /// Programme un demi-mot (PG), adresse alignée sur 2.
+    /// Programs a half-word (PG), address aligned to 2.
     fn program_half(&mut self, addr: u32, half: u16) -> Result<(), Error>;
-    /// Lit un mot.
+    /// Reads a word.
     fn read(&mut self, addr: u32) -> u32;
-    /// Reverrouille la flash.
+    /// Locks the flash again.
     fn lock(&mut self);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// N hors de 1..=32.
+    /// N outside 1..=32.
     BadSize,
-    /// La flash n'est pas vide après [`ERASE_TRIES`] effacements.
+    /// The flash is not blank after [`ERASE_TRIES`] erases.
     NotBlank { addr: u32 },
-    /// Erreur signalée par le contrôleur flash (PGERR, WRPRTERR, délai).
+    /// Error reported by the flash controller (PGERR, WRPRTERR, timeout).
     Hw,
-    /// Relecture différente de ce qui a été écrit.
+    /// Read-back differs from what was written.
     Verify { addr: u32 },
-    /// Paquet reçu alors que l'image est complète.
+    /// Packet received when the image is already complete.
     Overflow,
-    /// Image incomplète au moment de finir.
+    /// Image incomplete when finishing.
     Incomplete,
-    /// Table des vecteurs invalide : le mot 0 n'est pas écrit (la puce redémarrera sur le chargeur ST).
+    /// Invalid vector table: word 0 is not written (the chip will restart into the ST bootloader).
     BadVectors,
-    /// Appel hors séquence (avant l'effacement, après une erreur ou après la fin).
+    /// Out-of-sequence call (before the erase, after an error or after the end).
     State,
 }
 
-/// Où en est la réception.
+/// Reception progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
     More,
-    /// Tous les paquets sont reçus : appeler [`Updater::finish`].
+    /// All packets have been received: call [`Updater::finish`].
     Complete,
 }
 
@@ -91,20 +91,20 @@ enum Phase {
     Failed,
 }
 
-/// Mise à jour en cours. Petite (une vingtaine d'octets) : rien à copier, à placer en RAM avant
-/// l'effacement.
+/// Update in progress. Small (about twenty bytes): nothing to copy, to be placed in RAM before the
+/// erase.
 pub struct Updater {
     kb: u8,
     phase: Phase,
     received: u32,
-    /// Premier mot de l'image, écrit en dernier.
+    /// First word of the image, written last.
     word0: u32,
-    /// CRC32 des mots 1 à fin, au fil de l'écriture.
+    /// CRC32 of words 1 to the end, computed as they are written.
     crc: Crc32,
 }
 
 impl Updater {
-    /// Prépare une mise à jour de `kb` Ko, sans toucher à la flash.
+    /// Prepares an update of `kb` KB, without touching the flash.
     pub const fn new(kb: u8) -> Result<Self, Error> {
         if kb == 0 || kb as u32 > FLASH_SIZE / PAGE as u32 {
             return Err(Error::BadSize);
@@ -112,7 +112,7 @@ impl Updater {
         Ok(Self { kb, phase: Phase::New, received: 0, word0: BLANK, crc: Crc32::new() })
     }
 
-    /// Taille de l'image en octets.
+    /// Image size in bytes.
     #[inline(always)]
     pub fn image_len(&self) -> u32 {
         self.kb as u32 * PAGE as u32
@@ -123,14 +123,14 @@ impl Updater {
         self.received
     }
 
-    /// Vrai une fois l'image entière écrite et vérifiée.
+    /// True once the whole image has been written and verified.
     #[inline(always)]
     pub fn done(&self) -> bool {
         self.phase == Phase::Done
     }
 
-    /// Efface toute la flash et vérifie qu'elle est vide, mot 0 en premier. En cas d'échec,
-    /// recommence (page 0 puis effacement global) jusqu'à [`ERASE_TRIES`] fois.
+    /// Erases the whole flash and checks that it is blank, word 0 first. On failure, tries again
+    /// (page 0 then mass erase) up to [`ERASE_TRIES`] times.
     #[inline(always)]
     pub fn erase(&mut self, flash: &mut impl Flash) -> Result<(), Error> {
         if self.phase != Phase::New {
@@ -140,7 +140,7 @@ impl Updater {
         let mut last = Error::Hw;
         for attempt in 0..ERASE_TRIES {
             if attempt > 0 {
-                // Le mot 0 d'abord : c'est lui qui décide du filet.
+                // Word 0 first: it is the one that decides the safety net.
                 if let Err(e) = flash.erase_page(FLASH_BASE) {
                     last = e;
                     continue;
@@ -173,7 +173,7 @@ impl Updater {
         None
     }
 
-    /// Reçoit le paquet suivant (64 octets) : programmé et relu tout de suite, sauf le mot 0.
+    /// Receives the next packet (64 bytes): programmed and read back immediately, except word 0.
     #[inline(always)]
     pub fn feed(&mut self, packet: &[u8; PACKET], flash: &mut impl Flash) -> Result<Progress, Error> {
         if self.phase != Phase::Receiving {
@@ -200,8 +200,8 @@ impl Updater {
         Ok(if self.received == self.image_len() { Progress::Complete } else { Progress::More })
     }
 
-    /// Relit toute l'image (CRC), vérifie la table des vecteurs, puis programme le mot 0.
-    /// Reverrouille la flash dans tous les cas.
+    /// Reads back the whole image (CRC), checks the vector table, then programs word 0.
+    /// Locks the flash again in all cases.
     #[inline(always)]
     pub fn finish(&mut self, flash: &mut impl Flash) -> Result<(), Error> {
         if self.phase != Phase::Receiving {
@@ -237,7 +237,7 @@ impl Updater {
         Ok(())
     }
 
-    /// Abandon explicite (paquet court, délai dépassé…) : reverrouille, refuse toute suite.
+    /// Explicit abort (short packet, timeout…): locks again, refuses anything further.
     #[inline(always)]
     pub fn abort(&mut self, flash: &mut impl Flash) {
         if self.phase != Phase::Done {
@@ -253,7 +253,7 @@ impl Updater {
     }
 }
 
-/// CRC32 (IEEE, réfléchi), bit à bit : peu de code, assez rapide pour 32 Ko.
+/// CRC32 (IEEE, reflected), bit by bit: little code, fast enough for 32 KB.
 #[derive(Clone, Copy)]
 struct Crc32(u32);
 
@@ -264,7 +264,7 @@ impl Crc32 {
     #[inline(always)]
     fn word(&mut self, w: u32) {
         let mut c = self.0 ^ w;
-        // 32 bits d'un coup : équivaut aux 4 octets en little-endian.
+        // 32 bits at once: equivalent to the 4 bytes in little-endian.
         let mut i = 0;
         while i < 32 {
             c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
@@ -277,8 +277,8 @@ impl Crc32 {
     }
 }
 
-/// Programme un mot (demi-mot bas puis haut, en sautant les demi-mots `FFFF` déjà en place après
-/// l'effacement) et le relit.
+/// Programs a word (low half-word then high, skipping `FFFF` half-words already in place after the
+/// erase) and reads it back.
 #[inline(always)]
 fn write_word(flash: &mut impl Flash, addr: u32, word: u32) -> Result<(), Error> {
     let (lo, hi) = (word as u16, (word >> 16) as u16);
@@ -294,8 +294,8 @@ fn write_word(flash: &mut impl Flash, addr: u32, word: u32) -> Result<(), Error>
     Ok(())
 }
 
-/// `v` = mots 0 à 3 de l'image. Pile initiale dans la RAM et alignée ; vecteurs reset, NMI et
-/// HardFault en Thumb, après la table vérifiée et avant la fin de l'image.
+/// `v` = words 0 to 3 of the image. Initial stack in RAM and aligned; reset, NMI and HardFault
+/// vectors in Thumb, after the checked table and before the end of the image.
 #[inline(always)]
 pub fn check_vectors(v: &[u32; VECTORS_CHECKED as usize], image_end: u32) -> Result<(), Error> {
     let sp = v[0];

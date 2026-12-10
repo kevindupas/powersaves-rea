@@ -1,26 +1,26 @@
-//! Code exécuté depuis la RAM : il efface la flash pendant qu'il tourne.
+//! Code executed from RAM: it erases the flash while running.
 //!
-//! Règles (doc firmware §7.3) : interruptions coupées, aucun appel vers la flash (tout est
-//! `inline(always)` dans les deux points d'entrée, vérifié sur le désassemblage de l'image),
-//! sortie toujours par `OBL_LAUNCH` (rechargement des option bytes, donc de l'empty check).
+//! Rules (firmware doc §7.3): interrupts disabled, no calls into flash (everything is
+//! `inline(always)` in the two entry points, checked on the disassembly of the image), exit
+//! always through `OBL_LAUNCH` (reloads the option bytes, hence the empty check).
 
 use crate::reg::{self, flash, iwdg, scb, sys, systick, usb};
 use ps_proto::boot;
 use ps_proto::update::{self, Error, Flash, PACKET, Progress, Updater};
 
-/// Attente maximale d'une opération flash (tours de boucle ; MER ~40 ms au pire).
+/// Maximum wait for a flash operation (loop iterations; MER ~40 ms at worst).
 const FLASH_POLLS: u32 = 2_000_000;
-/// Délai maximal entre deux paquets de l'image, en ms.
+/// Maximum time between two packets of the image, in ms.
 const PACKET_TIMEOUT_MS: u32 = 5_000;
 
-/// Flash pilotée registre par registre (RM0091 §3.2).
+/// Flash driven register by register (RM0091 §3.2).
 struct RamFlash;
 
 #[inline(always)]
 fn wait_idle() -> Result<(), Error> {
     let mut n = 0;
     while reg::rd(flash::SR) & flash::SR_BSY != 0 {
-        // Sans effet si le chien de garde n'est pas lancé.
+        // No effect if the watchdog is not started.
         reg::wr(iwdg::KR, iwdg::KEY_RELOAD);
         n += 1;
         if n == FLASH_POLLS {
@@ -28,7 +28,7 @@ fn wait_idle() -> Result<(), Error> {
         }
     }
     let sr = reg::rd(flash::SR);
-    // Drapeaux effacés en écrivant 1.
+    // Flags cleared by writing 1.
     reg::wr(flash::SR, flash::SR_EOP | flash::SR_PGERR | flash::SR_WRPRTERR);
     if sr & (flash::SR_PGERR | flash::SR_WRPRTERR) != 0 {
         return Err(Error::Hw);
@@ -87,8 +87,8 @@ impl Flash for RamFlash {
     }
 }
 
-/// Attente active d'environ 50 ms à 48 MHz (300 ms à 8 MHz), chien de garde nourri : un reset
-/// IWDG avant `OBL_LAUNCH` ne rechargerait pas l'empty check.
+/// Busy wait of about 50 ms at 48 MHz (300 ms at 8 MHz), watchdog fed: an IWDG reset before
+/// `OBL_LAUNCH` would not reload the empty check.
 #[inline(always)]
 fn pause() {
     let mut i = 0u32;
@@ -98,8 +98,8 @@ fn pause() {
     }
 }
 
-/// Débranche (pull-up D+ coupé), laisse l'hôte le voir, puis recharge les option bytes
-/// (RM0091 §3.5.5 : `OBL_LAUNCH` provoque un reset). Réessaie si le reset n'est pas venu.
+/// Detaches (D+ pull-up off), gives the host time to see it, then reloads the option bytes
+/// (RM0091 §3.5.5: `OBL_LAUNCH` causes a reset). Retries if the reset did not happen.
 #[inline(always)]
 fn detach_and_reload() -> ! {
     reg::clr(usb::BCDR, usb::BCDR_DPPU);
@@ -110,7 +110,7 @@ fn detach_and_reload() -> ! {
     }
 }
 
-/// Reset système sans appel de fonction (`SCB::sys_reset` est en flash) : AIRCR.SYSRESETREQ.
+/// System reset without a function call (`SCB::sys_reset` is in flash): AIRCR.SYSRESETREQ.
 #[inline(always)]
 fn system_reset() -> ! {
     unsafe { core::arch::asm!("dsb") };
@@ -121,9 +121,9 @@ fn system_reset() -> ! {
     }
 }
 
-/// Filet de secours : efface la page 0 (mot 0 = FFFFFFFF), puis `OBL_LAUNCH` : la puce démarre
-/// sur le chargeur ST (DFU USB). Si le chargeur ST ne peut pas prendre la main (protection niveau
-/// 2, chargeur inconnu), rien n'est effacé : simple reset.
+/// Safety net: erases page 0 (word 0 = FFFFFFFF), then `OBL_LAUNCH`: the chip boots into the ST
+/// bootloader (USB DFU). If the ST bootloader cannot take over (level 2 protection, unknown
+/// bootloader), nothing is erased: plain reset.
 #[unsafe(link_section = ".data.ramfunc")]
 #[inline(never)]
 pub fn net() -> ! {
@@ -144,8 +144,8 @@ pub fn net() -> ! {
     detach_and_reload()
 }
 
-/// Attend le prochain paquet de l'endpoint 1 OUT et le copie. `None` : délai dépassé ou paquet
-/// de taille différente de 64 octets.
+/// Waits for the next packet on endpoint 1 OUT and copies it. `None`: timeout, or packet size
+/// other than 64 bytes.
 #[inline(always)]
 fn receive(out: &mut [u8; PACKET]) -> Option<()> {
     let mut ms = 0u32;
@@ -153,9 +153,9 @@ fn receive(out: &mut [u8; PACKET]) -> Option<()> {
         reg::wr(iwdg::KR, iwdg::KEY_RELOAD);
         let ep = reg::rd(usb::EP1R);
         if ep & usb::EP_CTR_RX != 0 {
-            // Descripteur de tampon de l'endpoint 1 : ADDR1_RX à +12, COUNT1_RX à +14
+            // Buffer descriptor of endpoint 1: ADDR1_RX at +12, COUNT1_RX at +14
             // ([BTABLE] + n*8 + 4/6, RM0091 §30.6.3).
-            // PMA en accès 16 bits seulement (schéma 2 × 16, comme stm32-usbd Word16x2).
+            // PMA with 16-bit accesses only (2 × 16 scheme, like stm32-usbd Word16x2).
             let bt = reg::rd(usb::BTABLE) & 0xFFF8;
             let desc = usb::PMA + bt + 8;
             let addr = unsafe { core::ptr::read_volatile((desc + 4) as *const u16) } as u32;
@@ -170,8 +170,8 @@ fn receive(out: &mut [u8; PACKET]) -> Option<()> {
                     i += 1;
                 }
             }
-            // CTR_RX à 0 (effacé), STAT_RX basculé vers VALID (11), CTR_TX écrit à 1 (inchangé),
-            // DTOG non touchés : macros ST _ClearEP_CTR_RX + _SetEPRxStatus.
+            // CTR_RX at 0 (cleared), STAT_RX toggled to VALID (11), CTR_TX written as 1 (unchanged),
+            // DTOGs not touched: ST macros _ClearEP_CTR_RX + _SetEPRxStatus.
             let w = (((ep & usb::EP_KEEP_RX) ^ usb::EP_STAT_RX) & !usb::EP_CTR_RX) | usb::EP_CTR_TX;
             reg::wr(usb::EP1R, w);
             return if ok { Some(()) } else { None };
@@ -185,14 +185,14 @@ fn receive(out: &mut [u8; PACKET]) -> Option<()> {
     }
 }
 
-/// Mise à jour `99 N` (N déjà validé). Ne revient jamais.
+/// `99 N` update (N already validated). Never returns.
 #[unsafe(link_section = ".data.ramfunc")]
 #[inline(never)]
 pub fn update(u: &mut Updater) -> ! {
     unsafe { core::arch::asm!("cpsid i") };
     let mut f = RamFlash;
-    // Tampon statique (.bss, mis à zéro au démarrage) : un tableau local serait initialisé par
-    // `__aeabi_memclr4`, qui est en flash.
+    // Static buffer (.bss, zeroed at boot): a local array would be initialized by
+    // `__aeabi_memclr4`, which is in flash.
     static mut PACKET_BUF: [u8; PACKET] = [0; PACKET];
     let packet = unsafe { &mut *core::ptr::addr_of_mut!(PACKET_BUF) };
     if u.erase(&mut f).is_ok() {
@@ -211,7 +211,7 @@ pub fn update(u: &mut Updater) -> ! {
             }
         }
     }
-    // Succès ou échec : même sortie. Image incomplète ou refusée => mot 0 vide => chargeur ST.
+    // Success or failure: same exit. Incomplete or rejected image => word 0 blank => ST bootloader.
     f.lock();
     detach_and_reload()
 }

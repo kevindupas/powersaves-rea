@@ -2,27 +2,27 @@ use super::*;
 
 const WORDS: usize = FLASH_SIZE as usize / 4;
 
-/// Double de la flash du STM32F042 : programmation par demi-mots, refusée sur un demi-mot non
-/// vide (PGERR), coupure de courant simulée après un nombre d'opérations donné.
+/// STM32F042 flash mock: programming by half-words, refused on a non-blank half-word (PGERR),
+/// simulated power loss after a given number of operations.
 struct MockFlash {
     w: Vec<u32>,
-    /// Opérations (effacement, programmation) encore possibles avant la « coupure ».
+    /// Operations (erase, programming) still possible before the "power loss".
     budget: usize,
-    /// Adresses de demi-mots programmés, dans l'ordre.
+    /// Addresses of programmed half-words, in order.
     log: Vec<u32>,
     locked: bool,
-    /// Effacement global incomplet simulé : ce mot garde sa valeur.
+    /// Simulated incomplete mass erase: this word keeps its value.
     stuck: Option<usize>,
-    /// Le mot `stuck` résiste aussi à ce nombre d'effacements de page.
+    /// The `stuck` word also withstands this number of page erases.
     stuck_pages: usize,
-    /// Bit retourné à la programmation de cette adresse.
+    /// Bit flipped when programming this address.
     flip_at: Option<u32>,
 }
 
 impl MockFlash {
     fn new() -> Self {
         Self {
-            w: vec![0x1234_5678; WORDS], // ancien firmware
+            w: vec![0x1234_5678; WORDS], // old firmware
             budget: usize::MAX,
             log: vec![],
             locked: true,
@@ -53,7 +53,7 @@ impl Flash for MockFlash {
         self.locked = false;
     }
     fn erase_all(&mut self) -> Result<(), Error> {
-        assert!(!self.locked, "effacement flash verrouillée");
+        assert!(!self.locked, "erase with flash locked");
         self.spend()?;
         for (i, w) in self.w.iter_mut().enumerate() {
             if Some(i) != self.stuck {
@@ -63,7 +63,7 @@ impl Flash for MockFlash {
         Ok(())
     }
     fn erase_page(&mut self, addr: u32) -> Result<(), Error> {
-        assert!(!self.locked, "effacement flash verrouillée");
+        assert!(!self.locked, "erase with flash locked");
         assert_eq!((addr - FLASH_BASE) % PAGE as u32, 0);
         self.spend()?;
         let first = Self::idx(addr);
@@ -83,7 +83,7 @@ impl Flash for MockFlash {
         Ok(())
     }
     fn program_half(&mut self, addr: u32, half: u16) -> Result<(), Error> {
-        assert!(!self.locked, "programmation flash verrouillée");
+        assert!(!self.locked, "programming with flash locked");
         self.spend()?;
         let i = Self::idx(addr);
         let shift = if addr % 4 == 2 { 16 } else { 0 };
@@ -104,7 +104,7 @@ impl Flash for MockFlash {
     }
 }
 
-/// Image valide de `kb` Ko : vecteurs plausibles, contenu pseudo-aléatoire, quelques mots FF.
+/// Valid image of `kb` KB: plausible vectors, pseudo-random contents, a few FF words.
 fn image(kb: u8) -> Vec<u8> {
     let len = kb as usize * PAGE;
     let mut img: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3]).collect();
@@ -113,12 +113,12 @@ fn image(kb: u8) -> Vec<u8> {
             img[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
         }
     };
-    put(0, 0x2000_1800); // pile en haut de la RAM
+    put(0, 0x2000_1800); // stack at the top of RAM
     put(1, 0x0800_00C1); // reset
     put(2, 0x0800_00C3); // NMI
     put(3, 0x0800_00C5); // HardFault
-    put(100, 0xFFFF_FFFF); // dans la page 0
-    put(300, 0xFFFF_FFFF); // page 1, si elle existe
+    put(100, 0xFFFF_FFFF); // in page 0
+    put(300, 0xFFFF_FFFF); // page 1, if it exists
     img
 }
 
@@ -126,14 +126,14 @@ fn packets(img: &[u8]) -> impl Iterator<Item = [u8; PACKET]> + '_ {
     img.as_chunks::<PACKET>().0.iter().copied()
 }
 
-/// Prépare et efface.
+/// Prepares and erases.
 fn begin(kb: u8, flash: &mut MockFlash) -> Result<Updater, Error> {
     let mut u = Updater::new(kb)?;
     u.erase(flash)?;
     Ok(u)
 }
 
-/// Déroule une mise à jour complète.
+/// Runs a complete update.
 fn run(img: &[u8], flash: &mut MockFlash) -> Result<(), Error> {
     let mut u = begin((img.len() / PAGE) as u8, flash)?;
     let mut last = Progress::More;
@@ -154,39 +154,39 @@ fn flash_matches(flash: &MockFlash, img: &[u8]) -> bool {
 }
 
 #[test]
-fn taille_bornee() {
+fn size_bounded() {
     let mut f = MockFlash::new();
     assert_eq!(begin(0, &mut f).err(), Some(Error::BadSize));
     assert_eq!(begin(33, &mut f).err(), Some(Error::BadSize));
-    assert_eq!(f.w[0], 0x1234_5678, "rien d'effacé pour une taille refusée");
+    assert_eq!(f.w[0], 0x1234_5678, "nothing erased for a rejected size");
     assert!(f.locked);
     assert!(begin(32, &mut f).is_ok());
 }
 
 #[test]
-fn mise_a_jour_complete() {
+fn complete_update() {
     for kb in [1, 11, 32] {
         let img = image(kb);
         let mut f = MockFlash::new();
         run(&img, &mut f).unwrap();
-        assert!(flash_matches(&f, &img), "{kb} Ko");
+        assert!(flash_matches(&f, &img), "{kb} KB");
         assert!(f.locked);
     }
 }
 
 #[test]
-fn premier_mot_ecrit_en_dernier() {
+fn first_word_written_last() {
     let img = image(11);
     let mut f = MockFlash::new();
     run(&img, &mut f).unwrap();
     let n = f.log.len();
-    // Les deux demi-mots du mot 0, et rien d'autre à cette adresse avant.
+    // The two half-words of word 0, and nothing else at that address before.
     assert_eq!(&f.log[n - 2..], &[FLASH_BASE, FLASH_BASE + 2]);
     assert!(!f.log[..n - 2].iter().any(|&a| a < FLASH_BASE + 4));
 }
 
 #[test]
-fn mot_0_vide_tant_que_finish_n_est_pas_appele() {
+fn word_0_blank_until_finish_is_called() {
     let img = image(11);
     let mut f = MockFlash::new();
     let mut u = begin(11, &mut f).unwrap();
@@ -198,14 +198,14 @@ fn mot_0_vide_tant_que_finish_n_est_pas_appele() {
 }
 
 #[test]
-fn coupure_de_courant_a_chaque_operation() {
-    // Pour chaque instant de coupure possible : soit la mise à jour est finie et l'image est
-    // exacte, soit le premier mot est vide (=> chargeur ST au prochain démarrage), soit — seul
-    // risque résiduel, documenté — la coupure tombe entre les deux demi-mots du mot 0.
+fn power_loss_at_every_operation() {
+    // For every possible moment of power loss: either the update is finished and the image is
+    // exact, or the first word is blank (=> ST bootloader at the next boot), or — the only
+    // residual risk, documented — the power loss falls between the two half-words of word 0.
     let img = image(3);
     let mut total = MockFlash::new();
     run(&img, &mut total).unwrap();
-    let ops = 1 + total.log.len(); // effacement + demi-mots
+    let ops = 1 + total.log.len(); // erase + half-words
     let mut residual = 0;
     for budget in 0..=ops {
         let mut f = MockFlash::new();
@@ -217,13 +217,13 @@ fn coupure_de_courant_a_chaque_operation() {
             }
             Err(_) => {
                 assert!(budget < ops);
-                assert!(f.locked, "flash reverrouillée après l'erreur");
+                assert!(f.locked, "flash locked again after the error");
                 if budget == 0 {
-                    assert_eq!(f.w[0], 0x1234_5678, "rien d'effacé");
+                    assert_eq!(f.w[0], 0x1234_5678, "nothing erased");
                 } else if !f.word0_blank() {
                     residual += 1;
-                    assert_eq!(budget, ops - 1, "seule la coupure entre les demi-mots du mot 0");
-                    assert_eq!(f.w[0] >> 16, 0xFFFF, "demi-mot haut pas encore écrit");
+                    assert_eq!(budget, ops - 1, "only the power loss between the half-words of word 0");
+                    assert_eq!(f.w[0] >> 16, 0xFFFF, "high half-word not written yet");
                 }
             }
         }
@@ -232,7 +232,7 @@ fn coupure_de_courant_a_chaque_operation() {
 }
 
 #[test]
-fn transfert_usb_interrompu_a_chaque_paquet() {
+fn usb_transfer_interrupted_at_every_packet() {
     let img = image(11);
     let n = img.len() / PACKET;
     for k in 0..n {
@@ -241,40 +241,40 @@ fn transfert_usb_interrompu_a_chaque_paquet() {
         for p in packets(&img).take(k) {
             assert_eq!(u.feed(&p, &mut f).unwrap(), Progress::More);
         }
-        assert!(f.word0_blank(), "{k} paquets");
+        assert!(f.word0_blank(), "{k} packets");
         assert_eq!(u.finish(&mut f), Err(Error::Incomplete));
         assert!(f.word0_blank());
         assert!(f.locked);
-        // Plus rien n'est accepté ensuite.
+        // Nothing is accepted afterwards.
         assert_eq!(u.feed(&[0; PACKET], &mut f), Err(Error::State));
     }
 }
 
 #[test]
-fn vecteurs_invalides_page_0_jamais_ecrite() {
+fn invalid_vectors_page_0_never_written() {
     let cases: [(usize, u32); 8] = [
-        (0, 0xFFFF_FFFF), // pile vide (image sans page 0)
-        (0, 0x2000_0000), // pile au tout début : rien d'utilisable
-        (0, 0x2000_1804), // au-delà des 6 Ko
-        (0, 0x2000_17FE), // mal alignée
-        (1, 0x0800_00C0), // reset sans le bit Thumb
-        (1, 0x0800_2C01), // reset pile à la fin de l'image de 11 Ko (borne exclue)
-        (2, 0x0800_000F), // NMI dans la table des vecteurs
-        (3, 0x0000_0001), // HardFault hors flash
+        (0, 0xFFFF_FFFF), // blank stack (image without page 0)
+        (0, 0x2000_0000), // stack at the very start: nothing usable
+        (0, 0x2000_1804), // beyond the 6 KB
+        (0, 0x2000_17FE), // misaligned
+        (1, 0x0800_00C0), // reset without the Thumb bit
+        (1, 0x0800_2C01), // reset exactly at the end of the 11 KB image (exclusive bound)
+        (2, 0x0800_000F), // NMI inside the vector table
+        (3, 0x0000_0001), // HardFault outside flash
     ];
     for (i, v) in cases {
         let mut img = image(11);
         img[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         let mut f = MockFlash::new();
-        assert_eq!(run(&img, &mut f), Err(Error::BadVectors), "mot {i} = {v:#X}");
+        assert_eq!(run(&img, &mut f), Err(Error::BadVectors), "word {i} = {v:#X}");
         assert!(f.word0_blank());
         assert!(f.locked);
     }
 }
 
 #[test]
-fn erreur_de_relecture() {
-    // Détectée à l'écriture, en page 1 comme en page 0 : mot 0 jamais écrit.
+fn read_back_error() {
+    // Detected on write, in page 1 as well as page 0: word 0 never written.
     let img = image(4);
     for addr in [FLASH_BASE + 0x408, FLASH_BASE + 20] {
         let mut f = MockFlash::new();
@@ -283,8 +283,8 @@ fn erreur_de_relecture() {
         assert!(f.word0_blank());
         assert!(f.locked);
     }
-    // Sur le mot 0 lui-même : erreur signalée (le firmware redémarre par OBL_LAUNCH ; mot non
-    // vide mais faux = cas résiduel du même ordre que la coupure entre demi-mots).
+    // On word 0 itself: error reported (the firmware restarts through OBL_LAUNCH; non-blank but
+    // wrong word = residual case of the same order as the power loss between half-words).
     let mut f = MockFlash::new();
     f.flip_at = Some(FLASH_BASE);
     assert_eq!(run(&img, &mut f), Err(Error::Verify { addr: FLASH_BASE }));
@@ -292,7 +292,7 @@ fn erreur_de_relecture() {
 }
 
 #[test]
-fn flash_alteree_apres_ecriture_detectee_par_le_crc() {
+fn flash_altered_after_write_detected_by_the_crc() {
     let img = image(4);
     let mut f = MockFlash::new();
     for i in [3, PAGE / 4 + 7] {
@@ -300,7 +300,7 @@ fn flash_alteree_apres_ecriture_detectee_par_le_crc() {
         for p in packets(&img) {
             u.feed(&p, &mut f).unwrap();
         }
-        f.w[i] ^= 0x10; // page 0 comprise
+        f.w[i] ^= 0x10; // page 0 included
         assert!(matches!(u.finish(&mut f), Err(Error::Verify { .. })));
         assert!(f.word0_blank());
         assert!(f.locked);
@@ -309,7 +309,7 @@ fn flash_alteree_apres_ecriture_detectee_par_le_crc() {
 }
 
 #[test]
-fn effacement_incomplet_detecte() {
+fn incomplete_erase_detected() {
     let mut f = MockFlash::new();
     f.stuck = Some(42);
     assert_eq!(begin(11, &mut f).err(), Some(Error::NotBlank { addr: FLASH_BASE + 42 * 4 }));
@@ -317,11 +317,11 @@ fn effacement_incomplet_detecte() {
 }
 
 #[test]
-fn mot_0_tetu_efface_par_les_tentatives_suivantes() {
-    // Revue : MER qui laisse le mot 0 => plus de DFU. On réessaie (page 0 puis MER).
+fn stubborn_word_0_erased_by_later_attempts() {
+    // Review: a MER that leaves word 0 => no more DFU. Try again (page 0 then MER).
     let mut f = MockFlash::new();
     f.stuck = Some(0);
-    f.stuck_pages = 1; // résiste au MER et au premier effacement de page
+    f.stuck_pages = 1; // withstands the MER and the first page erase
     let img = image(2);
     let mut u = Updater::new(2).unwrap();
     u.erase(&mut f).unwrap();
@@ -334,7 +334,7 @@ fn mot_0_tetu_efface_par_les_tentatives_suivantes() {
 }
 
 #[test]
-fn mot_0_jamais_efface() {
+fn word_0_never_erased() {
     let mut f = MockFlash::new();
     f.stuck = Some(0);
     assert_eq!(begin(2, &mut f).err(), Some(Error::NotBlank { addr: FLASH_BASE }));
@@ -342,7 +342,7 @@ fn mot_0_jamais_efface() {
 }
 
 #[test]
-fn paquet_en_trop_refuse() {
+fn extra_packet_rejected() {
     let img = image(1);
     let mut f = MockFlash::new();
     let mut u = begin(1, &mut f).unwrap();
@@ -354,13 +354,13 @@ fn paquet_en_trop_refuse() {
 }
 
 #[test]
-fn appels_hors_sequence_refuses() {
+fn out_of_sequence_calls_rejected() {
     let mut f = MockFlash::new();
     let mut u = Updater::new(1).unwrap();
-    assert_eq!(u.feed(&[0; PACKET], &mut f), Err(Error::State), "avant l'effacement");
+    assert_eq!(u.feed(&[0; PACKET], &mut f), Err(Error::State), "before the erase");
     assert_eq!(f.w[0], 0x1234_5678);
     let mut u = begin(1, &mut f).unwrap();
-    assert_eq!(u.erase(&mut f), Err(Error::State), "deuxième effacement");
+    assert_eq!(u.erase(&mut f), Err(Error::State), "second erase");
     let img = image(1);
     let mut u = begin(1, &mut f).unwrap();
     for p in packets(&img) {
@@ -368,11 +368,11 @@ fn appels_hors_sequence_refuses() {
     }
     u.finish(&mut f).unwrap();
     assert!(u.done());
-    assert_eq!(u.finish(&mut f), Err(Error::State), "deuxième finish");
+    assert_eq!(u.finish(&mut f), Err(Error::State), "second finish");
 }
 
 #[test]
-fn abandon_explicite() {
+fn explicit_abort() {
     let img = image(2);
     let mut f = MockFlash::new();
     let mut u = begin(2, &mut f).unwrap();
@@ -384,23 +384,23 @@ fn abandon_explicite() {
 }
 
 #[test]
-fn crc32_de_reference() {
-    // CRC32 IEEE de « 123456789 » = CBF43926 ; ici sur des mots, donc on vérifie sur 4 octets
-    // connus : CRC32(00 00 00 00) = 2144DF1C.
+fn reference_crc32() {
+    // IEEE CRC32 of "123456789" = CBF43926; here it works on words, so we check on 4 known
+    // bytes: CRC32(00 00 00 00) = 2144DF1C.
     let mut c = Crc32::new();
     c.word(0);
     assert_eq!(c.value(), 0x2144_DF1C);
-    // CRC32(« 1234 ») = 9BE3E0A3 (octets 31 32 33 34, mot little-endian).
+    // CRC32("1234") = 9BE3E0A3 (bytes 31 32 33 34, little-endian word).
     let mut c = Crc32::new();
     c.word(u32::from_le_bytes(*b"1234"));
     assert_eq!(c.value(), 0x9BE3_E0A3);
 }
 
-/// Image Datel réextraite localement (hors dépôt) : `PS_DATEL_FW=/chemin/fw.bin cargo test`.
+/// Datel image re-extracted locally (outside the repository): `PS_DATEL_FW=/path/fw.bin cargo test`.
 #[test]
-fn image_datel_acceptee() {
+fn datel_image_accepted() {
     let Ok(path) = std::env::var("PS_DATEL_FW") else {
-        eprintln!("PS_DATEL_FW absent : test sauté");
+        eprintln!("PS_DATEL_FW not set: test skipped");
         return;
     };
     let mut img = std::fs::read(path).unwrap();

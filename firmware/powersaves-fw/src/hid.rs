@@ -1,19 +1,19 @@
-//! Interface HID identique à celle de Datel (doc firmware §6.5, descripteurs relevés dans
-//! l'image : configuration à 0x08002638, rapport à 0x08002664).
+//! HID interface identical to Datel's (firmware doc §6.5, descriptors taken from the image:
+//! configuration at 0x08002638, report at 0x08002664).
 
 use ps_proto::{REPORT, Report};
 use usb_device::UsbDirection;
 use usb_device::class_prelude::*;
 use usb_device::control::{Recipient, RequestType};
 
-/// Descripteur de rapport Datel (25 octets) : page vendeur 0xFF00, 64 octets en entrée et en
-/// sortie, sans identifiant de rapport.
+/// Datel report descriptor (25 bytes): vendor page 0xFF00, 64 bytes in and out, no report
+/// ID.
 pub const REPORT_DESCRIPTOR: [u8; 25] = [
     0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x40,
     0x09, 0x01, 0x81, 0x00, 0x09, 0x01, 0x91, 0x00, 0xC0,
 ];
 
-/// Corps du descripteur HID (type 0x21) : HID 1.11, pays 0, un descripteur de rapport de 25 octets.
+/// Body of the HID descriptor (type 0x21): HID 1.11, country 0, one 25-byte report descriptor.
 pub const HID_DESCRIPTOR: [u8; 7] = [0x11, 0x01, 0x00, 0x01, 0x22, REPORT_DESCRIPTOR.len() as u8, 0x00];
 
 const DESC_HID: u8 = 0x21;
@@ -32,14 +32,14 @@ pub struct Hid<'a, B: UsbBus> {
     protocol: u8,
     rx: Option<Report>,
     in_busy: bool,
-    /// Resets de bus reçus depuis le démarrage.
+    /// Bus resets received since boot.
     pub bus_resets: u32,
 }
 
 impl<'a, B: UsbBus> Hid<'a, B> {
     pub fn new(alloc: &'a UsbBusAllocator<B>) -> Self {
         let iface = alloc.interface();
-        // Ordre et adresses de Datel : 0x81 IN puis 0x01 OUT, interrupt 64 octets, 1 ms.
+        // Datel's order and addresses: 0x81 IN then 0x01 OUT, interrupt 64 bytes, 1 ms.
         let ep_in = alloc
             .alloc(Some(EndpointAddress::from_parts(1, UsbDirection::In)), EndpointType::Interrupt, 64, 1)
             .expect("EP 0x81");
@@ -49,17 +49,17 @@ impl<'a, B: UsbBus> Hid<'a, B> {
         Self { iface, ep_in, ep_out, idle: 0, protocol: 1, rx: None, in_busy: false, bus_resets: 0 }
     }
 
-    /// Rapport OUT reçu, s'il y en a un.
+    /// OUT report received, if any.
     pub fn take(&mut self) -> Option<Report> {
         self.rx.take()
     }
 
-    /// Vrai si l'endpoint IN peut recevoir un rapport.
+    /// True if the IN endpoint can accept a report.
     pub fn in_ready(&self) -> bool {
         !self.in_busy
     }
 
-    /// Envoie un rapport IN (à n'appeler que si [`Self::in_ready`]).
+    /// Sends an IN report (only call if [`Self::in_ready`]).
     pub fn send(&mut self, r: &Report) -> bool {
         match self.ep_in.write(r) {
             Ok(_) => {
@@ -73,7 +73,7 @@ impl<'a, B: UsbBus> Hid<'a, B> {
 
 impl<B: UsbBus> UsbClass<B> for Hid<'_, B> {
     fn get_configuration_descriptors(&self, w: &mut DescriptorWriter) -> usb_device::Result<()> {
-        // Classe 3, sans sous-classe ni protocole, sans chaîne : 09 04 00 00 02 03 00 00 00.
+        // Class 3, no subclass or protocol, no string: 09 04 00 00 02 03 00 00 00.
         w.interface(self.iface, 0x03, 0x00, 0x00)?;
         w.write(DESC_HID, &HID_DESCRIPTOR)?;
         w.endpoint(&self.ep_in)?;
@@ -88,12 +88,12 @@ impl<B: UsbBus> UsbClass<B> for Hid<'_, B> {
 
     fn endpoint_out(&mut self, addr: EndpointAddress) {
         if addr != self.ep_out.address() || self.rx.is_some() {
-            // Rapport précédent pas encore traité : on ne lit pas, l'endpoint reste en NAK.
+            // Previous report not processed yet: do not read, the endpoint stays in NAK.
             return;
         }
         let mut buf = [0u8; REPORT];
         if let Ok(n) = self.ep_out.read(&mut buf) {
-            // Paquet court (jamais vu avec hidapi) : complété par des zéros.
+            // Short packet (never seen with hidapi): padded with zeros.
             buf[n..].fill(0);
             self.rx = Some(buf);
         }
@@ -120,13 +120,13 @@ impl<B: UsbBus> UsbClass<B> for Hid<'_, B> {
                     d[2..].copy_from_slice(&HID_DESCRIPTOR);
                     xfer.accept_with(&d).ok()
                 }
-                // Autre descripteur : laissé à usb-device (qui refusera).
+                // Other descriptor: left to usb-device (which will reject it).
                 _ => None,
             },
             (RequestType::Class, GET_IDLE) => xfer.accept_with(&[self.idle]).ok(),
             (RequestType::Class, GET_PROTOCOL) => xfer.accept_with(&[self.protocol]).ok(),
             (RequestType::Class, _) => xfer.reject().ok(),
-            // Requêtes standard (GET_STATUS, GET_INTERFACE…) : traitées par usb-device.
+            // Standard requests (GET_STATUS, GET_INTERFACE…): handled by usb-device.
             _ => None,
         };
     }
@@ -146,7 +146,7 @@ impl<B: UsbBus> UsbClass<B> for Hid<'_, B> {
                 xfer.accept().ok()
             }
             (RequestType::Class, _) => xfer.reject().ok(),
-            // Requêtes standard (SET_INTERFACE…) : traitées par usb-device.
+            // Standard requests (SET_INTERFACE…): handled by usb-device.
             _ => None,
         };
     }

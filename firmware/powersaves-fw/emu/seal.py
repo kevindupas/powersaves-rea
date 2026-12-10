@@ -1,5 +1,5 @@
-# Ajoute le sceau (ps_proto::seal : SEAL + CRC32 zlib) à la fin exacte de l'image, telle que la
-# calcule __pre_init : __sidata + (__edata - __sdata). Usage : seal.py <llvm-nm> <elf> <bin>
+# Appends the seal (ps_proto::seal: SEAL + zlib CRC32) at the exact end of the image, as computed
+# by __pre_init: __sidata + (__edata - __sdata). Usage: seal.py <llvm-nm> <elf> <bin>
 import struct
 import subprocess
 import sys
@@ -14,5 +14,5 @@ for line in subprocess.run([nm, elf], capture_output=True, text=True, check=True
 end = sym['__sidata'] + sym['__edata'] - sym['__sdata'] - 0x08000000
 d = open(path, 'rb').read()
 if len(d) != end or end % 4:
-    sys.exit(f"ÉCHEC fin d'image {end} (symboles) ≠ {len(d)} (objcopy)")
+    sys.exit(f"FAIL  end of image {end} (symbols) ≠ {len(d)} (objcopy)")
 open(path, 'wb').write(d + struct.pack('<II', 0x4C414553, zlib.crc32(d)))

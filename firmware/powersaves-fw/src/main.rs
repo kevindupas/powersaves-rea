@@ -1,8 +1,8 @@
-//! Firmware open source de la Datel PowerSaves (STM32F042F6P6), version « bootstrap ».
+//! Open source firmware for the Datel PowerSaves (STM32F042F6P6), "bootstrap" version.
 //!
-//! But : être sûr de démarrer, pour remplacer ensuite le firmware par USB (`99 N`). Contenu :
-//! USB HID identique à Datel, `TEST`, `0xE0` (informations, lecture seule), `08`/`09`, `99 N`.
-//! Commandes cartouche désactivées. Voir `docs/powersaves-firmware.md` §7.
+//! Goal: be sure to boot, so that the firmware can then be replaced over USB (`99 N`). Contents:
+//! USB HID identical to Datel, `TEST`, `0xE0` (information, read-only), `08`/`09`, `99 N`.
+//! Cartridge commands disabled. See `docs/powersaves-firmware.md` §7.
 #![no_std]
 #![no_main]
 
@@ -25,7 +25,7 @@ use stm32_usbd::{MemoryAccess, UsbBus, UsbPeripheral};
 use usb_device::bus::UsbBusAllocator;
 use usb_device::device::UsbDeviceState;
 
-/// Périphérique USB du STM32F042 pour `stm32-usbd` (mêmes valeurs que stm32f0xx-hal 0.18).
+/// STM32F042 USB peripheral for `stm32-usbd` (same values as stm32f0xx-hal 0.18).
 struct Usb;
 
 unsafe impl Sync for Usb {}
@@ -51,8 +51,8 @@ unsafe impl UsbPeripheral for Usb {
     }
 }
 
-/// Numéro de série comme la pile USB ST (et donc Datel) : UID0 + UID2 en 8 chiffres
-/// hexadécimaux, puis les 16 bits hauts d'UID1 en 4 chiffres, majuscules (0x0800051C).
+/// Serial number as in the ST USB stack (and therefore Datel): UID0 + UID2 as 8 hexadecimal
+/// digits, then the upper 16 bits of UID1 as 4 digits, uppercase (0x0800051C).
 fn serial() -> &'static str {
     static mut SERIAL: [u8; 12] = [0; 12];
     let uid = |i: u32| reg::rd(reg::sys::UID + 4 * i);
@@ -65,7 +65,7 @@ fn serial() -> &'static str {
     for i in 0..4 {
         buf[8 + i] = hex((s1 >> (28 - 4 * i)) as u8 & 0xF);
     }
-    // Que des chiffres et des majuscules ASCII.
+    // Only ASCII digits and uppercase letters.
     unsafe { core::str::from_utf8_unchecked(buf) }
 }
 
@@ -73,11 +73,11 @@ fn hex(n: u8) -> u8 {
     if n < 10 { b'0' + n } else { b'A' + n - 10 }
 }
 
-/// Taille de mise à jour utilisée par la variante d'émulation `emu-update`.
+/// Update size used by the `emu-update` emulation variant.
 #[cfg(feature = "emu-update")]
 const EMU_KB: u8 = 16;
 
-/// `08` / `09` : débranche (pull-up D+ coupé) puis redémarre, comme Datel.
+/// `08` / `09`: detaches (D+ pull-up off) then reboots, like Datel.
 fn reboot() -> ! {
     reg::clr(reg::usb::BCDR, reg::usb::BCDR_DPPU);
     cortex_m::asm::delay(2_400_000); // ~50 ms
@@ -98,7 +98,7 @@ fn main() -> ! {
 
     #[cfg(feature = "emu-update")]
     {
-        // Émulation seulement : mise à jour de EMU_KB Ko dès le démarrage.
+        // Emulation only: EMU_KB KB update right at boot.
         if let Ok(mut u) = Updater::new(EMU_KB) {
             ram::update(&mut u);
         }
@@ -132,15 +132,15 @@ fn main() -> ! {
 
         if let Some(r) = hid.take() {
             if !engine.idle() {
-                // Réponse abandonnée par l'hôte : on jette ce qui restait à envoyer.
+                // Response abandoned by the host: discard what was left to send.
                 pending = None;
             }
             match engine.on_out(&r, &mut board) {
                 Action::None => {}
                 Action::Reboot => reboot(),
                 Action::Update(kb) => {
-                    // N déjà borné par le moteur ; Updater construit ici, en RAM (pile), avant
-                    // tout effacement.
+                    // N already bounded by the engine; Updater built here, in RAM (stack), before any
+                    // erase.
                     if let Ok(mut u) = Updater::new(kb) {
                         ram::update(&mut u);
                     }
@@ -164,14 +164,14 @@ fn main() -> ! {
 
 #[exception]
 fn SysTick() {
-    // Seule l'interruption écrit : lecture puis écriture suffisent (pas d'atomique RMW sur M0).
+    // Only the interrupt writes: a load then a store is enough (no atomic RMW on M0).
     let ms = boot::MS.load(Ordering::Relaxed);
     boot::MS.store(ms.wrapping_add(1), Ordering::Relaxed);
 }
 
 #[exception]
 unsafe fn NonMaskableInt() {
-    // Erreur de parité RAM ou autre : traitée comme une faute.
+    // RAM parity error or other: treated as a fault.
     boot::fault()
 }
 

@@ -1,530 +1,530 @@
-# PowerSaves AS233 : matériel et firmware Datel (analyse)
+# PowerSaves AS233: hardware and Datel firmware (analysis)
 
-Objectif : écrire un **firmware open source** pour la PowerSaves (même protocole USB, plus le délai
-après le préfixe `00` des cartes infrarouges), installable depuis l'appli comme plugin.
+Goal: write an **open source firmware** for the PowerSaves (same USB protocol, plus the delay after
+the `00` prefix of infrared cards), installable from the app as a plugin.
 
-> Les sections 1 à 7 ont été écrites **avant** l'essai réel et portent sur le firmware v1.55. L'essai a
-> échoué et l'appareil est perdu : lire la **section 8** avant d'envoyer quoi que ce soit.
+> Sections 1 to 7 were written **before** the real attempt and cover firmware v1.55. The attempt
+> failed and the device is lost: read **section 8** before sending anything.
 
-## 1. Matériel (photos de la carte, décembre 2026)
+## 1. Hardware (photos of the board, December 2026)
 
-- Microcontrôleur : **STM32F042F6P6** (ST, Cortex-M0, 32 Ko de flash, 6 Ko de RAM, USB sans quartz,
+- Microcontroller: **STM32F042F6P6** (ST, Cortex-M0, 32 KB of flash, 6 KB of RAM, crystal-less USB,
   TSSOP-20).
-- Régulateur : 1117 3,3 V (AMS1117-3.3).
-- Des pastilles rondes de test sont reliées à des pattes du microcontrôleur (SWD probable, à vérifier).
-- Chargeur de démarrage ST en ROM (USB DFU, `0483:DF11`) : ineffaçable. On y entre avec BOOT0 à 3,3 V
-  au démarrage. **C'est le filet de secours** si la flash est vide ou cassée. Patte BOOT0 : à vérifier
-  dans la fiche technique ST (DS10050, brochage TSSOP-20) avant tout flash.
+- Regulator: 1117 3.3 V (AMS1117-3.3).
+- Round test pads are connected to microcontroller pins (probably SWD, to check).
+- ST bootloader in ROM (USB DFU, `0483:DF11`): cannot be erased. It is entered with BOOT0 at 3.3 V
+  at startup. **This is the safety net** if the flash is empty or broken. BOOT0 pin: to check in the
+  ST datasheet (DS10050, TSSOP-20 pinout) before any flashing.
 
-## 2. Où trouver le firmware Datel (à réextraire, ne pas committer : propriétaire)
+## 2. Where to find the Datel firmware (extract it yourself, do not commit it: proprietary)
 
-1. Logiciel officiel v1.55 (codejunkies.com, clé de licence du manuel) :
-   `powersaves3ds-software-155.zip` (Windows) et `powersaves3DS-mac-155.zip`.
-2. Le zip Windows contient `powersaves_setup_v1.55.exe` (Inno Setup 5.5). L'ouvrir sans l'exécuter :
+1. Official software v1.55 (codejunkies.com, licence key from the manual):
+   `powersaves3ds-software-155.zip` (Windows) and `powersaves3DS-mac-155.zip`.
+2. The Windows zip contains `powersaves_setup_v1.55.exe` (Inno Setup 5.5). Open it without running it:
    `innoextract -s -d out powersaves_setup_v1.55.exe` → `out/app/PowerSaves3DS.exe`.
-3. Dans `PowerSaves3DS.exe`, le firmware est **en clair** à l'offset **0x64AD88**, environ **0x2B88**
-   octets (11 Ko). Signature : table de vecteurs, pile `0x200008A8`, reset `0x0800025D`.
-   L'appli Mac ne le contient pas sous cette forme.
-4. Désassembler (Homebrew LLVM) :
+3. In `PowerSaves3DS.exe`, the firmware is stored **in the clear** at offset **0x64AD88**, about
+   **0x2B88** bytes (11 KB). Signature: vector table, stack `0x200008A8`, reset `0x0800025D`.
+   The Mac app does not contain it in this form.
+4. Disassemble (Homebrew LLVM):
    ```
    llvm-objcopy -I binary -O elf32-littlearm --rename-section .data=.text,alloc,load,code fw.bin fw.elf
-   llvm-objdump -d --triple=thumbv6m-none-eabi fw.elf      # adresses à décaler de 0x08000000
+   llvm-objdump -d --triple=thumbv6m-none-eabi fw.elf      # addresses must be offset by 0x08000000
    ```
 
-## 3. Structure du firmware Datel
+## 3. Structure of the Datel firmware
 
-- Lié à **0x08000000** : image complète de la flash, **sans chargeur de démarrage séparé**.
-- Reset (0x0800025C) : copie la table de vecteurs (0x08000000–0x080000C0) en RAM à 0x20000000
-  (remappage SRAM, le Cortex-M0 n'a pas de VTOR), puis l'init C à 0x080000C0.
-- Table de copie des sections (0x080001A0) : notamment le **code exécuté en RAM**, copié de flash
-  0x080026E0 vers RAM **0x200000C0–0x200004CC**.
-- Variable RAM 0x20000544 initialisée à 0x08000000 (adresse d'écriture de la mise à jour).
+- Linked at **0x08000000**: full flash image, **with no separate bootloader**.
+- Reset (0x0800025C): copies the vector table (0x08000000–0x080000C0) to RAM at 0x20000000
+  (SRAM remap, the Cortex-M0 has no VTOR), then runs the C init at 0x080000C0.
+- Section copy table (0x080001A0): notably the **code executed from RAM**, copied from flash
+  0x080026E0 to RAM **0x200000C0–0x200004CC**.
+- RAM variable 0x20000544 initialised to 0x08000000 (write address of the update).
 
-## 4. Protocole de mise à jour (commande `0x99`)
+## 4. Update protocol (command `0x99`)
 
-Gestionnaire dans le firmware à 0x08000C3C (`cmp r3, #0x99`) : coupe les interruptions, lit l'octet 1
-du rapport (**N**), puis appelle la fonction RAM **0x20000440** avec N. Cette fonction :
+Handler in the firmware at 0x08000C3C (`cmp r3, #0x99`): disables interrupts, reads byte 1 of the
+report (**N**), then calls the RAM function **0x20000440** with N. This function:
 
-1. fin = 0x08000000 + N × 1024 ;
-2. déverrouille la flash (FLASH 0x40022000, clés KEYR) ;
-3. **efface toute la flash** (fonction 0x20000264 : bit MER puis STRT de FLASH_CR) ;
-4. boucle (fonction 0x200002F8) : attend un paquet USB OUT (polling direct du périphérique USB,
-   0x40005C00), écrit son contenu en demi-mots à partir de 0x08000000, jusqu'à atteindre la fin ;
-5. verrouille la flash, déconnecte l'USB (BCDR, 0x40005C58), petite attente ;
-6. redémarre (0x20000428 : AIRCR = 0x05FA0004).
+1. end = 0x08000000 + N × 1024;
+2. unlocks the flash (FLASH 0x40022000, KEYR keys);
+3. **erases the whole flash** (function 0x20000264: MER bit then STRT bit of FLASH_CR);
+4. loops (function 0x200002F8): waits for a USB OUT packet (direct polling of the USB peripheral,
+   0x40005C00), writes its contents as half-words starting at 0x08000000, until the end is reached;
+5. locks the flash, disconnects USB (BCDR, 0x40005C58), waits briefly;
+6. restarts (0x20000428: AIRCR = 0x05FA0004).
 
-Donc : rapport `[99, N]`, puis N Ko de firmware brut en paquets de 64 octets. **Aucune signature,
-aucun chiffrement, aucune somme de contrôle.** Taille du firmware Datel v1.55 : N = 11.
+So: report `[99, N]`, then N KB of raw firmware in 64-byte packets. **No signature, no encryption,
+no checksum.** Size of the Datel v1.55 firmware: N = 11.
 
-Détails relus dans le désassemblage (décembre 2026, étape 1) :
+Details re-read in the disassembly (December 2026, step 1):
 
-- Seul l'octet 0 (`0x99`) est testé ; N = octet 1, sans borne. Les octets 2 à 63 sont ignorés.
-  Avant l'appel, l'endpoint OUT 1 est réarmé (64 octets) et les interruptions coupées.
-- Fin = `*(0x20000544)` (0x08000000) + N × 1024. Effacement : attente BSY (délai 0xB0000 tours),
-  MER, STRT, attente, MER retombe. Erreurs d'effacement non vérifiées.
-- Boucle de réception : lit `USB_ISTR` (0x40005C44) ; si CTR et EP_ID = 1, et `EP1R.CTR_RX`, efface
-  CTR_RX, lit `COUNT_RX` dans la BTABLE, copie le paquet de la PMA vers le tampon, puis programme
-  **4 octets par 4 octets** (deux demi-mots, PG) à l'adresse courante. Un paquet dont la longueur
-  n'est pas multiple de 4 est arrondi au-dessus (octets de reste du tampon). Erreurs PGERR et
-  WRPRTERR non vérifiées. Le test de fin est fait **après chaque paquet entier** : les paquets
-  suivants sont ignorés (redémarrage).
-- Après la fin : LOCK, coupure du pull-up USB (BCDR.DPPU), attente d'environ 16 M tours, reset.
-- Conséquence : il faut envoyer une image complétée à N × 1024 octets (remplissage `FF`), en
-  rapports de sortie de 64 octets de données (65 avec l'identifiant de rapport 0 côté hidapi).
-- **N trop grand** (par exemple `99 44 …` → N = 68, fin à 0x08011000) : l'écriture déborderait de la
-  flash de 32 Ko. Ne jamais envoyer N > 32.
-- **Logiciel Datel v1.55 (`PowerSaves3DS.exe`, appli JUCE)** : aucune construction de rapport `0x99`
-  trouvée (les rapports sont bâtis par `movw $0xCC00, -0x50(%ebp)` : commandes 0x02, 0x04, 0x06, 0x08,
-  0x09, 0x10, 0x11, 0x12, 0x30 et 0x13–0x15 par variable) ; l'image du firmware n'est référencée par
-  aucune adresse absolue ; pas de chaîne « DFU ». Le logiciel v1.55 ne semble donc pas utiliser cette
-  mise à jour. L'origine de `99 44 46 55` (« \x99DFU », ancienne doc) reste inconnue. Sans
-  importance pour nous : le gestionnaire du firmware est lu en entier, c'est lui qui recevra notre
-  premier envoi ; et pour remettre le firmware Datel, c'est notre outil qui l'enverra (`99 0B` +
-  l'image réextraite localement).
+- Only byte 0 (`0x99`) is tested; N = byte 1, with no bound. Bytes 2 to 63 are ignored.
+  Before the call, OUT endpoint 1 is re-armed (64 bytes) and interrupts are disabled.
+- End = `*(0x20000544)` (0x08000000) + N × 1024. Erase: wait on BSY (timeout 0xB0000 iterations),
+  MER, STRT, wait, MER cleared. Erase errors are not checked.
+- Receive loop: reads `USB_ISTR` (0x40005C44); if CTR and EP_ID = 1, and `EP1R.CTR_RX`, clears
+  CTR_RX, reads `COUNT_RX` in the BTABLE, copies the packet from the PMA to the buffer, then programs
+  it **4 bytes at a time** (two half-words, PG) at the current address. A packet whose length is not
+  a multiple of 4 is rounded up (leftover bytes from the buffer). PGERR and WRPRTERR errors are not
+  checked. The end test is done **after each whole packet**: the packets that follow are ignored
+  (restart).
+- After the end: LOCK, USB pull-up turned off (BCDR.DPPU), wait of about 16 M iterations, reset.
+- Consequence: the image sent must be filled up to N × 1024 bytes (`FF` fill), in output reports of
+  64 data bytes (65 with report ID 0 on the hidapi side).
+- **N too large** (for example `99 44 …` → N = 68, end at 0x08011000): the write would run past the
+  end of the 32 KB flash. Never send N > 32.
+- **Datel software v1.55 (`PowerSaves3DS.exe`, JUCE app)**: no code building a `0x99` report was
+  found (reports are built by `movw $0xCC00, -0x50(%ebp)`: commands 0x02, 0x04, 0x06, 0x08,
+  0x09, 0x10, 0x11, 0x12, 0x30, and 0x13–0x15 through a variable); the firmware image is not
+  referenced by any absolute address; there is no "DFU" string. So the v1.55 software does not seem
+  to use this update. The origin of `99 44 46 55` ("\x99DFU", old documentation) remains unknown. This
+  does not matter to us: the firmware handler has been read in full, and it is the one that will
+  receive our first upload; and to put the Datel firmware back, our own tool will send it (`99 0B` +
+  the image re-extracted locally).
 
-### Risques
+### Risks
 
-- **Le chargeur Datel se bloque à jamais sur toute autre activité USB pendant la réception**
-  (boucle 0x200002F8, relu en décembre 2026) : il lit `USB_ISTR` ; si `CTR` est levé pour
-  l'endpoint 0 (requête de contrôle) ou pour l'endpoint 1 sans `CTR_RX` (rapport IN terminé), il
-  relit `ISTR` sans jamais effacer le drapeau (0x2000031C → 0x20000314 → 0x2000031C, et `bge` à
-  0x20000346). Le mot 0 étant écrit en premier, un blocage laisse une flash partielle avec des
-  vecteurs valides. D'où, côté hôte : ouverture exclusive, 100 ms de silence avant `99`, aucun
-  autre programme ni outil d'inventaire USB pendant l'envoi, pas d'interruption (Ctrl-C, veille).
-- L'effacement est total et immédiat. Transfert coupé ou firmware qui ne démarre pas = plus d'USB
-  applicatif : récupération uniquement par le chargeur ST (BOOT0).
-- Notre firmware doit garder une commande de mise à jour équivalente (même format `99 N`) pour que les
-  mises à jour suivantes passent par l'USB, et que le logiciel Datel puisse remettre son firmware.
-- **« Empty check » des STM32F04x : confirmé** (RM0091 rev 10 §2.5, AN2606 rev 71 pattern 6 et
-  §16). Voir section 7.1 pour les conditions exactes.
-  - Pour en profiter, notre gestionnaire `0x99` écrit la **page 0 (table des vecteurs) en
-    dernier**.
-  - Le chargeur Datel écrit dans l'ordre (0x08000000 d'abord) : le premier flash n'en profite pas,
-    seulement nos propres mises à jour ensuite.
+- **The Datel loader hangs forever on any other USB activity during reception**
+  (loop 0x200002F8, re-read in December 2026): it reads `USB_ISTR`; if `CTR` is set for
+  endpoint 0 (control request) or for endpoint 1 without `CTR_RX` (IN report completed), it
+  re-reads `ISTR` without ever clearing the flag (0x2000031C → 0x20000314 → 0x2000031C, and `bge` at
+  0x20000346). Since word 0 is written first, a hang leaves a partial flash with valid
+  vectors. Hence, on the host side: exclusive open, 100 ms of silence before `99`, no other
+  program or USB inventory tool during the upload, no interruption (Ctrl-C, sleep).
+- The erase is total and immediate. An interrupted transfer or a firmware that does not start = no
+  more application USB: recovery only through the ST bootloader (BOOT0).
+- Our firmware must keep an equivalent update command (same `99 N` format) so that later updates go
+  through USB, and so that the Datel software can put its own firmware back.
+- **STM32F04x "empty check": confirmed** (RM0091 rev 10 §2.5, AN2606 rev 71 pattern 6 and
+  §16). See section 7.1 for the exact conditions.
+  - To benefit from it, our `0x99` handler writes **page 0 (vector table)
+    last**.
+  - The Datel loader writes in order (0x08000000 first): the first flash does not benefit from it,
+    only our own later updates do.
 
-## 5. À faire (dans l'ordre)
+## 5. To do (in order)
 
-1. ~~Lire dans le désassemblage : brochage, SPI, descripteurs USB, format des rapports HID.~~ Fait :
+1. ~~Read in the disassembly: pinout, SPI, USB descriptors, HID report format.~~ Done:
    section 6.
-2. ~~Vérifier l'octet N et la taille des paquets.~~ Fait côté firmware (section 4). Côté logiciel
-   Datel : pas d'envoi `0x99` trouvé, voir section 4.
-3. ~~Repérer BOOT0 (fiche technique) et préparer le filet de secours.~~ Fait : section 7.
-4. Écrire le firmware (plan : section 7), même protocole USB que `crates/powersaves`, avec le
-   délai ~60 µs après `00` (cartes IR), et la commande `99 N`.
-5. Outil d'envoi dans la crate `powersaves` (hors liste blanche lecture seule : module séparé,
-   confirmation explicite), puis plugin dans l'appli.
+2. ~~Check byte N and the packet size.~~ Done on the firmware side (section 4). On the Datel
+   software side: no `0x99` upload found, see section 4.
+3. ~~Locate BOOT0 (datasheet) and prepare the safety net.~~ Done: section 7.
+4. Write the firmware (plan: section 7), same USB protocol as `crates/powersaves`, with the
+   ~60 µs delay after `00` (IR cards), and the `99 N` command.
+5. Upload tool in the `powersaves` crate (outside the read-only allowlist: separate module,
+   explicit confirmation), then a plugin in the app.
 
-## 6. Analyse détaillée du firmware Datel v1.55 (étape 1, décembre 2026)
+## 6. Detailed analysis of the Datel v1.55 firmware (step 1, December 2026)
 
-Image : 0x2B88 octets, SHA-256 `17b24cbf16a016d794c47aca462c8b7257520619ea4c9ec39070a1d88ddc357c`
-(octets 0x64AD88–0x64D910 de `PowerSaves3DS.exe`). Adresses ci-dessous : en flash (0x08……) ou en
-RAM (0x20……). Code C compilé avec la bibliothèque ST « Standard Peripheral » et la pile USB device
-ST (structures `GPIO_InitTypeDef`, `USBD_HandleTypeDef`).
+Image: 0x2B88 bytes, SHA-256 `17b24cbf16a016d794c47aca462c8b7257520619ea4c9ec39070a1d88ddc357c`
+(bytes 0x64AD88–0x64D910 of `PowerSaves3DS.exe`). Addresses below are in flash (0x08……) or in
+RAM (0x20……). C code compiled with the ST "Standard Peripheral" library and the ST USB device
+stack (`GPIO_InitTypeDef`, `USBD_HandleTypeDef` structures).
 
-### 6.1 Horloge et démarrage
+### 6.1 Clock and startup
 
-- `SystemInit` (0x08000324) : HSI48 allumé (RCC_CR2.HSI48ON), SYSCLK = HSI48 (48 MHz), FLASH_ACR =
-  0x11 (prefetch, 1 état d'attente). Pas de quartz.
-- USB : horloge du périphérique USB et du CRS activées (APB1 bits 23 et 27), CRS synchronisé sur le
-  SOF USB (CFGR.SYNCSRC = 2), AUTOTRIMEN et CEN (fonctions 0x08000F58–0x08000FAC).
-- `main` (0x0800028C) : horloges GPIOA/B/C/F, **toutes les broches en analogique** (GPIOA 0–7,
-  GPIOB, GPIOC, GPIOF), puis **PB8 en sortie à 1**, SYSCFG.MEM_MODE = 3 (SRAM en 0, vecteurs copiés),
-  `USBD_Init`, puis boucle vide : tout se passe en interruption USB (IRQ 31, 0x080003D4).
-- SYSCFG.PA11_PA12_RMP n'est pas mis : l'USB fonctionne quand même sur ce boîtier.
-- Les options (option bytes) ne sont jamais touchées (pas de clé OPTKEYR dans l'image).
-- PA13/PA14 (SWD) ne sont jamais reconfigurées : le SWD reste utilisable pendant que le firmware
-  tourne.
+- `SystemInit` (0x08000324): HSI48 turned on (RCC_CR2.HSI48ON), SYSCLK = HSI48 (48 MHz), FLASH_ACR =
+  0x11 (prefetch, 1 wait state). No crystal.
+- USB: clocks of the USB peripheral and the CRS enabled (APB1 bits 23 and 27), CRS synchronised to
+  the USB SOF (CFGR.SYNCSRC = 2), AUTOTRIMEN and CEN (functions 0x08000F58–0x08000FAC).
+- `main` (0x0800028C): GPIOA/B/C/F clocks, **all pins set to analog** (GPIOA 0–7,
+  GPIOB, GPIOC, GPIOF), then **PB8 as output at 1**, SYSCFG.MEM_MODE = 3 (SRAM at 0, vectors copied),
+  `USBD_Init`, then an empty loop: everything happens in the USB interrupt (IRQ 31, 0x080003D4).
+- SYSCFG.PA11_PA12_RMP is not set: USB works anyway on this package.
+- The option bytes are never touched (no OPTKEYR key in the image).
+- PA13/PA14 (SWD) are never reconfigured: SWD remains usable while the firmware is
+  running.
 
-### 6.2 Brochage (tout en GPIO, aucun SPI matériel, aucun timer)
+### 6.2 Pinout (all GPIO, no hardware SPI, no timer)
 
-| Broche MCU | Patte TSSOP-20 (à vérifier, DS10050) | Rôle déduit |
+| MCU pin | TSSOP-20 pin (to check, DS10050) | Deduced role |
 |---|---|---|
-| PA0–PA7 | 6–13 | bus de données cartouche D0–D7 (écrit d'un bloc via ODR, octet = D7…D0) |
-| PA7 | 13 | aussi **MOSI** de la puce de save (= D7) |
-| PA6 | 12 | aussi **MISO** de la puce de save (= D6) |
-| PB1 | 14 | **CLK** cartouche (bus ROM et SCK de la save) |
-| PF0 | 2 | **/CS1** (ROM), actif bas |
-| PF1 | 3 | **/CS2** (puce de save SPI), actif bas |
-| PB8 | 1 (BOOT0/PB8) | **alimentation de la cartouche**, active à 0 (1 au démarrage et en `0x10`) |
+| PA0–PA7 | 6–13 | cartridge data bus D0–D7 (written in one go through ODR, byte = D7…D0) |
+| PA7 | 13 | also **MOSI** of the save chip (= D7) |
+| PA6 | 12 | also **MISO** of the save chip (= D6) |
+| PB1 | 14 | cartridge **CLK** (ROM bus and SCK of the save chip) |
+| PF0 | 2 | **/CS1** (ROM), active low |
+| PF1 | 3 | **/CS2** (SPI save chip), active low |
+| PB8 | 1 (BOOT0/PB8) | **cartridge power**, active at 0 (1 at startup and on `0x10`) |
 | PA11/PA12 | 17/18 | USB |
-| PA13/PA14 | 19/20 | SWD (non utilisées) |
+| PA13/PA14 | 19/20 | SWD (unused) |
 
-- Correspondance PAn = Dn : déduite de l'écriture d'octet entier dans ODR (les en-têtes ROM lus
-  sont justes, donc aucune permutation).
-- /RES de la cartouche n'est piloté par aucune broche : la remise à zéro passe par la coupure
-  d'alimentation (PB8).
-- **PB8 est aussi BOOT0** : si la patte 1 est bien BOOT0/PB8 (à vérifier dans DS10050), le circuit
-  d'alimentation de la cartouche est branché dessus. À mesurer avant de compter sur BOOT0 comme
-  filet de secours (niveau au repos, résistance de tirage).
-- Vitesse GPIO : 50 MHz (« level 3 ») pour les sorties.
+- PAn = Dn mapping: deduced from the whole-byte write to ODR (the ROM headers read are
+  correct, so there is no permutation).
+- The cartridge /RES is not driven by any pin: reset is done by cutting the
+  power (PB8).
+- **PB8 is also BOOT0**: if pin 1 really is BOOT0/PB8 (to check in DS10050), the cartridge power
+  circuit is connected to it. To be measured before relying on BOOT0 as a safety
+  net (idle level, pull resistor).
+- GPIO speed: 50 MHz ("level 3") for the outputs.
 
-### 6.3 SPI logiciel (puce de save), fonction 0x0800085C
+### 6.3 Software SPI (save chip), function 0x0800085C
 
-Mode 0, MSB d'abord, sans aucun délai. Par bit : CLK à 0 ; MOSI = bit ; CLK à 1 ; lecture de MISO
-(PA6). Environ 25 cycles par bit à 48 MHz, soit **~2 MHz**, constant. Rien n'attend après l'octet
-`00` des cartes infrarouges : c'est la cause de l'échec de lecture (section 7 du protocole).
+Mode 0, MSB first, with no delay at all. For each bit: CLK to 0; MOSI = bit; CLK to 1; read MISO
+(PA6). About 25 cycles per bit at 48 MHz, i.e. **~2 MHz**, constant. Nothing waits after the `00`
+byte of infrared cards: this is the cause of the read failure (section 7 of the protocol document).
 
-### 6.4 Bus ROM (NTR/CTR)
+### 6.4 ROM bus (NTR/CTR)
 
-- Écriture d'un octet (0x080007F4) : PA0–7 en sortie, puis par octet : CLK à 0, ODR = octet, CLK à
-  1 ; PA0–7 repassent en entrée à la fin.
-- Lecture d'un octet : CLK à 0, lecture de IDR (PA0–7), CLK à 1.
-- **Aucune attente de latence** après la commande NTR (`0x13`) : d'où le préambule `00 FF…` et
-  l'en-tête décalé observés.
-- `0x14` (CTR) et `0x30` : après la commande, coups d'horloge jusqu'à ce que **D0 passe à 1**. En
-  `0x30`, toutes les 0x200 octets de réponse : 4 coups d'horloge puis la même attente sur D0.
-  Ces attentes n'ont **aucun délai maximal** (blocage possible sans cartouche).
-  - Séquence exacte après la commande (0x08000E20) : CLK = 0, CLK = 1 (un coup complet), puis
-    CLK = 0, lecture de D0 ; tant que D0 = 0 : CLK = 1, CLK = 0, relecture ; enfin CLK = 1.
-  - En `0x30` (gestionnaire IN, 0x080008EE) : compteur remis à 0 au début, + 64 après chaque
-    rapport (même le dernier, même incomplet). Après un rapport : s'il ne reste rien, 4 coups si
-    le compteur vaut 0x200, puis /CS1 = 1 ; sinon, si le compteur vaut 0x200 : 4 coups complets,
-    même attente sur D0, compteur à 0 ; puis lecture du rapport suivant.
+- Writing a byte (0x080007F4): PA0–7 as outputs, then for each byte: CLK to 0, ODR = byte, CLK to
+  1; PA0–7 go back to inputs at the end.
+- Reading a byte: CLK to 0, read IDR (PA0–7), CLK to 1.
+- **No latency wait** after the NTR command (`0x13`): hence the observed `00 FF…` preamble and
+  shifted header.
+- `0x14` (CTR) and `0x30`: after the command, clock pulses until **D0 goes to 1**. With
+  `0x30`, every 0x200 bytes of response: 4 clock pulses, then the same wait on D0.
+  These waits have **no timeout** (possible hang without a cartridge).
+  - Exact sequence after the command (0x08000E20): CLK = 0, CLK = 1 (one full pulse), then
+    CLK = 0, read D0; while D0 = 0: CLK = 1, CLK = 0, read again; finally CLK = 1.
+  - With `0x30` (IN handler, 0x080008EE): counter reset to 0 at the start, + 64 after each
+    report (even the last one, even if incomplete). After a report: if nothing is left, 4 pulses if
+    the counter equals 0x200, then /CS1 = 1; otherwise, if the counter equals 0x200: 4 full pulses,
+    same wait on D0, counter to 0; then the next report is read.
 
 ### 6.5 USB
 
-- Appareil : USB 2.0 pleine vitesse, classe 0, EP0 de 64 octets, **VID 0x1C1A, PID 0x03D5**,
-  bcdDevice 0x0200, chaînes 1 « Datel », 2 « 3DS Powersaves », 3 numéro de série tiré de l'UID
-  (0x1FFFF7AC–0x1FFFF7B4, comme la pile ST), langue 0x0409.
-- Configuration (41 octets) : 1 interface, auto-alimenté (0xC0), 100 mA. Interface HID (classe 3,
-  sans sous-classe), 2 endpoints : **0x81 IN interrupt 64 octets, 1 ms** et **0x01 OUT interrupt
-  64 octets, 1 ms**. Descripteur HID 1.11, pays 0.
-- Descripteur de rapport (25 octets) :
+- Device: USB 2.0 full speed, class 0, 64-byte EP0, **VID 0x1C1A, PID 0x03D5**,
+  bcdDevice 0x0200, strings 1 "Datel", 2 "3DS Powersaves", 3 serial number derived from the UID
+  (0x1FFFF7AC–0x1FFFF7B4, like the ST stack), language 0x0409.
+- Configuration (41 bytes): 1 interface, self-powered (0xC0), 100 mA. HID interface (class 3,
+  no subclass), 2 endpoints: **0x81 IN interrupt 64 bytes, 1 ms** and **0x01 OUT interrupt
+  64 bytes, 1 ms**. HID descriptor 1.11, country 0.
+- Report descriptor (25 bytes):
   `06 00 FF 09 01 A1 01 15 00 26 FF 00 75 08 95 40 09 01 81 00 09 01 91 00 C0`
-  (page vendeur 0xFF00, 64 octets en entrée, 64 en sortie, sans identifiant de rapport).
-- Requêtes de classe : GET/SET_IDLE, GET/SET_PROTOCOL gérées (variables 0x200006BC–0x200006C8).
+  (vendor page 0xFF00, 64 bytes in, 64 bytes out, no report ID).
+- Class requests: GET/SET_IDLE, GET/SET_PROTOCOL handled (variables 0x200006BC–0x200006C8).
 
-### 6.6 Format des rapports (gestionnaire OUT 0x08000AA4, IN 0x080008C8)
+### 6.6 Report format (OUT handler 0x08000AA4, IN handler 0x080008C8)
 
-Rapport OUT de 64 octets (le `0x00` d'identifiant ajouté par hidapi ne passe pas sur le fil) :
+64-byte OUT report (the `0x00` ID added by hidapi does not go over the wire):
 
-| Octet | Contenu |
+| Byte | Contents |
 |---|---|
-| 0 | commande |
-| 1–2 | longueur de la commande (u16 LE), mémorisée en 0x200006CC |
-| 3–4 | longueur de la réponse (u16 LE), mémorisée en 0x200006D0 |
-| 5–63 | 59 premiers octets de la commande |
+| 0 | command |
+| 1–2 | command length (u16 LE), stored at 0x200006CC |
+| 3–4 | response length (u16 LE), stored at 0x200006D0 |
+| 5–63 | first 59 bytes of the command |
 
-- **Commande sur plusieurs rapports : gérée** pour `0x13`, `0x14`, `0x15`, `0x30`. Tant qu'il reste
-  des octets de commande, l'état (0x200006C0) garde le code, et chaque rapport OUT suivant fournit
-  **64 octets bruts** de commande (sans en-tête). /CS reste actif pendant toute la commande.
-- Réponse : par rapports IN de 64 octets. Le premier est envoyé à la fin de la commande, les
-  suivants depuis l'interruption « IN terminé ». Le dernier rapport est complété par le reste du
-  tampon (octets sans signification au-delà de la longueur demandée).
-- **/CS retombe à la fin de chaque commande** (dernier octet de réponse envoyé, ou tout de suite si
-  la réponse est vide). Une commande = une sélection de puce.
-- Tant que l'état n'est pas revenu à 0, un rapport OUT est pris comme suite de commande, même s'il
-  commence par un code : d'où l'obligation de lire toute la réponse (ou de vider la file) avant la
-  commande suivante.
+- **Command spanning several reports: supported** for `0x13`, `0x14`, `0x15`, `0x30`. As long as
+  command bytes remain, the state (0x200006C0) keeps the code, and each following OUT report provides
+  **64 raw bytes** of command (no header). /CS stays active during the whole command.
+- Response: in 64-byte IN reports. The first is sent at the end of the command, the
+  following ones from the "IN complete" interrupt. The last report is filled with the rest of the
+  buffer (meaningless bytes beyond the requested length).
+- **/CS is released at the end of each command** (last response byte sent, or immediately if
+  the response is empty). One command = one chip select.
+- Until the state has returned to 0, an OUT report is taken as the continuation of a command, even if
+  it starts with a code: hence the need to read the whole response (or drain the queue) before the
+  next command.
 
-| Code | Effet dans le firmware |
+| Code | Effect in the firmware |
 |---|---|
-| `0x02` TEST | réponse de 64 octets : `41 70 70` (« App ») puis le reste du tampon IN |
-| `0x08`, `0x09` | coupe le pull-up USB (BCDR.DPPU) puis reset (AIRCR) |
-| `0x10` | coupe la cartouche : PA0–7, GPIOB (sauf PB8), GPIOC, GPIOF en analogique, PB8 = 1 |
-| `0x11`, `0x12`, `0x20` | **identiques** : PB8 = 0 (alimentation), /CS1 = /CS2 = 1, CLK = 1 en sortie, PA0–7 en entrée |
-| `0x13` NTR | /CS1 = 0, commande sur le bus ROM, lecture de la réponse sans attente |
-| `0x14` CTR | idem, avec attente de D0 = 1 avant la réponse |
-| `0x30` | lecture CTR par blocs de 0x200 avec attente de D0 entre les blocs |
-| `0x15` SPI | /CS2 = 0, PA7 en sortie, commande puis réponse en lisant avec `FF` envoyé |
-| `0x16` | comme `0x15`, puis envoie `FF` jusqu'à ce que le **bit 0 lu soit 0** (attente WIP) avant la réponse |
-| `0x17` | comme `0x15` |
-| `0x99` | mise à jour du firmware (section 4) |
-| autres | ignorés (l'endpoint est simplement réarmé) |
+| `0x02` TEST | 64-byte response: `41 70 70` ("App") then the rest of the IN buffer |
+| `0x08`, `0x09` | turns off the USB pull-up (BCDR.DPPU) then resets (AIRCR) |
+| `0x10` | powers off the cartridge: PA0–7, GPIOB (except PB8), GPIOC, GPIOF to analog, PB8 = 1 |
+| `0x11`, `0x12`, `0x20` | **identical**: PB8 = 0 (power), /CS1 = /CS2 = 1, CLK = 1 as output, PA0–7 as inputs |
+| `0x13` NTR | /CS1 = 0, command on the ROM bus, response read without waiting |
+| `0x14` CTR | same, with a wait for D0 = 1 before the response |
+| `0x30` | CTR read in blocks of 0x200 with a wait on D0 between blocks |
+| `0x15` SPI | /CS2 = 0, PA7 as output, command then response, read while sending `FF` |
+| `0x16` | like `0x15`, then sends `FF` until **bit 0 reads as 0** (WIP wait) before the response |
+| `0x17` | like `0x15` |
+| `0x99` | firmware update (section 4) |
+| others | ignored (the endpoint is simply re-armed) |
 
-Défauts du firmware Datel à ne pas reproduire :
-- `0x16`/`0x17` avec une réponse non vide : le gestionnaire IN ne les traite pas, l'état reste
-  bloqué (plus aucune commande, même `0x08`, jusqu'au débranchement). Utilisables seulement avec
-  une réponse vide.
-- Attentes sans délai maximal (D0, WIP).
-- Commandes et réponses traitées dans l'interruption USB.
+Flaws of the Datel firmware not to reproduce:
+- `0x16`/`0x17` with a non-empty response: the IN handler does not process them, the state stays
+  stuck (no more commands, not even `0x08`, until unplugged). Usable only with
+  an empty response.
+- Waits with no timeout (D0, WIP).
+- Commands and responses processed inside the USB interrupt.
 
-### 6.7 Ce que ça implique pour notre firmware
+### 6.7 What this means for our firmware
 
-- Même VID/PID, mêmes descripteurs, même format de rapport et même machine à états (commandes sur
-  plusieurs rapports, /CS par commande) : `crates/powersaves`, powerslaves et nabu.tools marchent
-  sans changement.
-- SPI : ajouter l'attente après le premier octet quand il vaut `00` (cartes IR, ~60 µs, à régler),
-  et pouvoir ralentir l'horloge (1 MHz pour l'octet `00`, GBATEK).
-- Délais maximaux partout (D0, WIP), et `0x16` corrigé.
-- Garder `0x99 N` avec le même format (N ≤ 32), pour que les mises à jour suivantes passent par
-  l'USB et qu'on puisse remettre le firmware Datel.
-- Ne pas toucher aux option bytes, ni à PA13/PA14 (SWD).
+- Same VID/PID, same descriptors, same report format and same state machine (commands spanning
+  several reports, /CS per command): `crates/powersaves`, powerslaves and nabu.tools work
+  unchanged.
+- SPI: add the wait after the first byte when it is `00` (IR cards, ~60 µs, to be tuned),
+  and allow the clock to be slowed down (1 MHz for the `00` byte, GBATEK).
+- Timeouts everywhere (D0, WIP), and `0x16` fixed.
+- Keep `0x99 N` with the same format (N ≤ 32), so that later updates go through
+  USB and the Datel firmware can be put back.
+- Do not touch the option bytes, nor PA13/PA14 (SWD).
 
-## 7. Plan du firmware (étape 2, validé décembre 2026)
+## 7. Firmware plan (step 2, approved December 2026)
 
-### 7.1 Vérifications dans la doc ST
+### 7.1 Checks in the ST documentation
 
-Sources : RM0091 rev 10, AN2606 rev 71, fiche STM32F042x4/x6 DocID025832 rev 5 (téléchargées sur
-st.com, hors dépôt).
+Sources: RM0091 rev 10, AN2606 rev 71, STM32F042x4/x6 datasheet DocID025832 rev 5 (downloaded from
+st.com, outside the repository).
 
-- **Empty check** (RM0091 §2.5, F04x et F09x seulement) : un flag interne est mis à jour **au
-  chargement des option bytes** (mise sous tension, ou bit `OBL_LAUNCH` de `FLASH_CR`). Il vaut 1
-  si le mot à 0x08000000 se lit `FFFFFFFF`. Si BOOT0 désigne la flash principale et que le flag
-  vaut 1, la puce démarre sur le chargeur ST. Un reset NVIC ne recharge **pas** le flag.
-- **BOOT0** (DocID025832 table 13) : TSSOP20 pin 1 = `PB8-BOOT0`. BOOT0 vient de la broche si
-  `BOOT_SEL` = 1, sinon du bit `nBOOT0` des option bytes (RM0091 §2.5 et §4). Inutilisable sans
-  toucher la carte : seul l'empty check compte pour nous.
-- **Chargeur ST** (AN2606 §16) : 13 Ko à 0x1FFFC400, 6 Ko de RAM, HSI48 + CRS, USART1, USART2,
-  I2C1, **DFU USB**. Sur TSSOP20, l'USB passe par PA11/PA12 remappées sur les broches 17/18 : le
-  chargeur ne le gère qu'à partir de la **V10.1** (« dynamic support of USART/USB interfaces on
-  PA11/12 IOs for small packages »). Défaut connu de la V10.1 : échecs avec certains contrôleurs
-  USB rapides, contournement par un hub. Octet de version : 0x1FFFF6A6 (AN2606, table des
-  versions, valeur attendue 0xA1).
-- Note AN2606 : impossible de sauter vers le chargeur ST depuis le code utilisateur, sauf si le
-  premier mot de la flash est vide. D'où notre filet : effacer la page 0 puis `OBL_LAUNCH`.
+- **Empty check** (RM0091 §2.5, F04x and F09x only): an internal flag is updated **when the
+  option bytes are loaded** (power-on, or `OBL_LAUNCH` bit of `FLASH_CR`). It is 1
+  if the word at 0x08000000 reads as `FFFFFFFF`. If BOOT0 selects the main flash and the flag
+  is 1, the chip boots into the ST bootloader. An NVIC reset does **not** reload the flag.
+- **BOOT0** (DocID025832 table 13): TSSOP20 pin 1 = `PB8-BOOT0`. BOOT0 comes from the pin if
+  `BOOT_SEL` = 1, otherwise from the `nBOOT0` bit of the option bytes (RM0091 §2.5 and §4). Unusable
+  without touching the board: only the empty check matters to us.
+- **ST bootloader** (AN2606 §16): 13 KB at 0x1FFFC400, 6 KB of RAM, HSI48 + CRS, USART1, USART2,
+  I2C1, **USB DFU**. On TSSOP20, USB goes through PA11/PA12 remapped to pins 17/18: the
+  bootloader only supports this from **V10.1** onwards ("dynamic support of USART/USB interfaces on
+  PA11/12 IOs for small packages"). Known V10.1 issue: failures with some fast USB
+  controllers, worked around with a hub. Version byte: 0x1FFFF6A6 (AN2606, version
+  table, expected value 0xA1).
+- AN2606 note: it is impossible to jump to the ST bootloader from user code, unless the
+  first word of the flash is empty. Hence our safety net: erase page 0 then `OBL_LAUNCH`.
 
-**Remap PA11/PA12 : Datel ne le fait pas, et l'USB marche.** La doc (RM0091 §9.1.1, note 5 de la
-table 13) et le forum ST disent que l'USB sur TSSOP20 exige `PA11_PA12_RMP` (bit 4 de
-`SYSCFG_CFGR1`). Relevé par émulation (Unicorn) de toutes les écritures registres de l'init Datel,
-du reset jusqu'à la boucle principale :
-- vecteurs copiés de 0x08000000 vers 0x20000000 (0xC0 octets), puis `SYSCFG_CFGR1` = 3
-  (`MEM_MODE` = SRAM en 0) ;
-- **`RCC_APB2ENR` n'est jamais écrit** : SYSCFG reste sans horloge, l'écriture précédente est très
-  probablement ignorée (sans conséquence : les vecteurs en flash sont les mêmes) ;
-- aucun remap PA11/PA12 ;
-- `RCC_AHBENR` = 0x004E0000 (GPIOA, B, C, F), `RCC_APB1ENR` |= USBEN puis CRSEN,
-  `RCC_CFGR3` = 0 (USB sur HSI48), `RCC_CR2` = HSI48ON, `FLASH_ACR` = 0x11, `RCC_CFGR` SW = HSI48 ;
-- CRS : `CRS_CFGR` SYNCSRC = USB SOF, `CRS_CR` AUTOTRIMEN puis CEN ;
-- USB : `USB_CNTR` FRES puis 0, `ISTR` = 0, `BTABLE` = 0, `CNTR` = 0xBF00, `USB_BCDR` DPPU.
+**PA11/PA12 remap: Datel does not do it, and USB works.** The documentation (RM0091 §9.1.1, note 5 of
+table 13) and the ST forum say that USB on TSSOP20 requires `PA11_PA12_RMP` (bit 4 of
+`SYSCFG_CFGR1`). Recorded by emulating (Unicorn) all the register writes of the Datel init,
+from reset to the main loop:
+- vectors copied from 0x08000000 to 0x20000000 (0xC0 bytes), then `SYSCFG_CFGR1` = 3
+  (`MEM_MODE` = SRAM at 0);
+- **`RCC_APB2ENR` is never written**: SYSCFG stays unclocked, so the previous write is very
+  probably ignored (with no consequence: the vectors in flash are the same);
+- no PA11/PA12 remap;
+- `RCC_AHBENR` = 0x004E0000 (GPIOA, B, C, F), `RCC_APB1ENR` |= USBEN then CRSEN,
+  `RCC_CFGR3` = 0 (USB on HSI48), `RCC_CR2` = HSI48ON, `FLASH_ACR` = 0x11, `RCC_CFGR` SW = HSI48;
+- CRS: `CRS_CFGR` SYNCSRC = USB SOF, `CRS_CR` AUTOTRIMEN then CEN;
+- USB: `USB_CNTR` FRES then 0, `ISTR` = 0, `BTABLE` = 0, `CNTR` = 0xBF00, `USB_BCDR` DPPU.
 
-Décision : notre init reproduit exactement celle de Datel (pas de remap, pas de SYSCFG), puisque
-c'est elle qui marche sur cette carte. Le chargeur ST, lui, gère seul ses broches (V10.1+).
+Decision: our init reproduces Datel's exactly (no remap, no SYSCFG), since that is the one
+that works on this board. The ST bootloader handles its own pins (V10.1+).
 
-### 7.2 Langage et structure
+### 7.2 Language and structure
 
-Rust `no_std`, `stm32f0xx-hal` (feature `stm32f042`), `usb-device` + `stm32-usbd`. Même langage que
-`crates/powersaves`, pile USB éprouvée sur F042, logique testable sur le Mac. Classe HID écrite à la
-main pour reproduire au bit près le descripteur Datel.
+Rust `no_std`, `stm32f0xx-hal` (feature `stm32f042`), `usb-device` + `stm32-usbd`. Same language as
+`crates/powersaves`, USB stack proven on the F042, logic testable on the Mac. HID class written by
+hand to reproduce the Datel descriptor bit for bit.
 
-- `crates/ps-proto` (`no_std`, logique pure, testée sur le Mac) : parsing des rapports, commandes
-  sur plusieurs rapports, machine à états, planificateur de mise à jour.
-- `firmware/powersaves-fw` (cible `thumbv6m-none-eabi`) : horloge HSI48 + CRS calquée sur Datel,
-  GPIO (SPI et bus ROM en logiciel), USB, flash.
-- `crates/powersaves/src/update.rs` (étape 4) : hors liste blanche, confirmation explicite.
+- `crates/ps-proto` (`no_std`, pure logic, tested on the Mac): report parsing, commands
+  spanning several reports, state machine, update planner.
+- `firmware/powersaves-fw` (target `thumbv6m-none-eabi`): HSI48 + CRS clock modelled on Datel's,
+  GPIO (SPI and ROM bus in software), USB, flash.
+- `crates/powersaves/src/update.rs` (step 4): outside the allowlist, explicit confirmation.
 
-### 7.3 Mise à jour `99 N`
+### 7.3 `99 N` update
 
-- Même protocole côté hôte : N, puis les paquets de 64 octets dans l'ordre, N ≤ 32.
-- Le firmware (`ps-proto::update`) efface tout, vérifie que la flash est vide (mot 0 d'abord,
-  jusqu'à 4 tentatives : effacement de la page 0 puis global), programme et relit chaque mot au
-  fil de l'eau **sauf le mot 0** (pointeur de pile initial), gardé en RAM. À la fin : CRC de toute
-  l'image relue, contrôle des vecteurs (pile, reset, NMI, HardFault), puis le mot 0 en tout
-  dernier. Coupure en route : mot 0 = `FFFFFFFF`, donc chargeur ST au prochain branchement.
-- Risques résiduels : le mot 0 s'écrit en deux demi-mots, une coupure entre les deux (~50 µs)
-  laisse un mot ni vide ni valide (pile 0xFFFFxxxx) : **rattrapé** depuis la vérification au
-  démarrage (7.4), qui ne touche jamais la pile et voit la CRC fausse. Reste impossible à supprimer :
-  un effacement global coupé laisse un contenu indéterminé.
-- Obligations du firmware :
-  - tout le chemin de mise à jour en RAM, `Updater` construit **avant** l'effacement, aucun appel
-    vers la flash ensuite (ni `memcpy`/`memset` de compiler_builtins, ni chemin de panique) ;
-  - après une erreur comme après un succès, redémarrer par `OBL_LAUNCH` (recharge les option
-    bytes, donc l'empty check), jamais par un reset NVIC : sinon la puce démarre sur une flash
-    vide et se bloque jusqu'au débranchement ;
-  - abandonner si aucun paquet n'arrive pendant quelques secondes, et refuser un paquet de moins
-    de 64 octets (Datel arrondit) ;
-  - côté hôte (étape 4) : vérifier que l'appareil est au repos (`TEST` → « App ») juste avant
-    `99 N`, sinon une commande sur plusieurs rapports en cours avalerait `99 N` et l'image comme
-    données de bus (comportement Datel conservé).
-- Jamais d'écriture des option bytes.
+- Same protocol on the host side: N, then the 64-byte packets in order, N ≤ 32.
+- The firmware (`ps-proto::update`) erases everything, checks that the flash is empty (word 0 first,
+  up to 4 attempts: page 0 erase then mass erase), programs and reads back each word as it
+  goes **except word 0** (initial stack pointer), kept in RAM. At the end: CRC of the whole
+  image read back, vector check (stack, reset, NMI, HardFault), then word 0 at the very
+  end. Power cut along the way: word 0 = `FFFFFFFF`, so ST bootloader the next time it is plugged in.
+- Residual risks: word 0 is written as two half-words, and a power cut between the two (~50 µs)
+  leaves a word that is neither empty nor valid (stack 0xFFFFxxxx): **recovered** since the startup
+  check was added (7.4), as it never touches the stack and sees the wrong CRC. Still impossible to
+  eliminate: an interrupted mass erase leaves undetermined contents.
+- Requirements for the firmware:
+  - the whole update path in RAM, `Updater` built **before** the erase, no call
+    to flash afterwards (neither `memcpy`/`memset` from compiler_builtins, nor the panic path);
+  - after an error as after a success, restart through `OBL_LAUNCH` (reloads the option
+    bytes, hence the empty check), never through an NVIC reset: otherwise the chip boots from an
+    empty flash and hangs until unplugged;
+  - give up if no packet arrives for a few seconds, and reject a packet of less
+    than 64 bytes (Datel rounds up);
+  - on the host side (step 4): check that the device is idle (`TEST` → "App") just before
+    `99 N`, otherwise a multi-report command in progress would swallow `99 N` and the image as
+    bus data (Datel behaviour preserved).
+- Never write the option bytes.
 
-**Boucle principale.** Les attentes (D0 jusqu'à ~0,5 s, WIP jusqu'à ~4 s, sans cartouche ou
-puce bloquée) ne doivent pas affamer l'USB : dans le firmware n° 2, `usb-device` sera servi dans
-l'interruption USB (réponses aux requêtes de contrôle pendant une attente), le moteur de commandes
-tournant dans la boucle principale avec une file d'un rapport OUT. Le bootstrap, sans commande
-cartouche donc sans attente longue, sert `usb-device` par scrutation dans la boucle principale.
+**Main loop.** The waits (D0 up to ~0.5 s, WIP up to ~4 s, without a cartridge or with a
+stuck chip) must not starve USB: in firmware no. 2, `usb-device` will be serviced in
+the USB interrupt (control requests answered during a wait), with the command engine
+running in the main loop with a queue of one OUT report. The bootstrap, which has no cartridge
+commands and therefore no long waits, services `usb-device` by polling in the main loop.
 
-### 7.4 Premier firmware : « bootstrap » minimal
+### 7.4 First firmware: minimal "bootstrap"
 
-Envoyé par le chargeur Datel (dans l'ordre, sans filet). Il doit donc être minimal :
-- USB HID identique, `TEST` (0x02), `0x99` ;
-- `0xE0`, en lecture seule : option bytes, identifiant du chargeur ST, drapeaux de reset, compteur
-  d'échecs, UID, et lecture de la flash et de la mémoire système (pour identifier la version du
-  chargeur ST avant de compter sur son DFU). L'état du remap n'y figure pas : `SYSCFG` n'a pas
-  d'horloge dans ce firmware (comme chez Datel), sa lecture ne dirait rien ;
-- **filet logiciel** (décisions dans `ps_proto::boot`, testées sur le Mac) :
-  - échec = reset du chien de garde, faute (HardFault, NMI, panique) tant que l'USB n'est pas
-    configuré, horloge HSI48 absente, ou « au moins 2 resets de bus USB et pas de configuration
-    10 s après le premier ». Sans hôte, ou avec un seul reset (hôte qui refuse l'appareil par
-    politique : USBGuard, VM, KVM ; ou qui le met en veille), on attend indéfiniment : un firmware
-    sain ne doit jamais être effacé parce que l'hôte ne veut pas de lui ;
-  - le compteur (RAM non initialisée, marque `PSFW`) repart de zéro après une coupure (POR) ou un
-    rechargement des option bytes (sortie d'une mise à jour ou du filet) ;
-  - au 3e échec d'affilée : effacer la page 0 puis `OBL_LAUNCH`, réessayé tant que le reset ne
-    vient pas. Le chargeur ST DFU démarre alors, récupérable depuis le Mac (`dfu-util`), si sa
-    version le permet (7.1) ;
-  - le filet n'efface **rien** (simple reset) si le chargeur ST ne pourrait pas prendre la main :
-    protection en lecture niveau 2 (`RDPRT` = 11, chargeur désactivé) ou identifiant à 0x1FFFF6A6
-    différent de 0xA1 (0x1FFFF6A6 est l'identifiant du chargeur, pas sa version : égalité stricte) ;
-  - parité RAM active (option byte `RAM_PARITY_CHECK` à 0) : une lecture d'un octet jamais écrit
-    depuis la mise sous tension lève une NMI. `__pre_init` met alors toute la RAM à zéro avant de
-    rendre la main (RM0091 : initialiser toute la SRAM) ; sans cela, la pile et `memcpy` liraient
-    de la RAM jamais écrite et la NMI ferait redémarrer en boucle, sans USB et sans filet (trouvé
-    par la revue avant le premier envoi ; firmware Datel insensible : sa NMI ne fait rien). Le
-    compteur, remis à zéro, ne dépasse pas 2 et le filet automatique est hors service. Parité
-    inactive : RAM non touchée (le compteur doit survivre). À lire par `0xE0` dès que le bootstrap
-    tourne.
-- **vérification de l'image au démarrage** (`src/early.rs`, `ps_proto::seal`) : l'image se termine
-  par un sceau de 8 octets (`SEAL` + CRC32 zlib de tout ce qui précède, ajouté par
-  `emu/check.sh`). Avant même l'initialisation de la RAM, `__pre_init` (assembleur, placé juste
-  après la table des vecteurs, sans jamais toucher la pile) recalcule la CRC (~100 ms à 8 MHz pour
-  13 Ko, ~260 ms pour 32 Ko, estimé au nombre de cycles ; chien de garde nourri à chaque mot).
-  Sceau absent ou CRC fausse : si le
-  filet est autorisé (mêmes conditions que plus haut), il copie en RAM une routine autonome qui
-  efface la page 0 puis lance `OBL_LAUNCH` → chargeur ST. Le chargeur Datel écrivant dans l'ordre,
-  tout ce chemin (vecteurs, `bl __pre_init` en tête de `Reset`, `__pre_init`, routine) est en
-  place après **9 paquets** sur 208 : un envoi Datel interrompu au-delà (blocage du chargeur Datel,
-  §4) se récupère en débranchant puis rebranchant la PowerSaves (le chargeur ST DFU apparaît :
-  0483:DF11). **Reste un créneau sans récupération : un blocage pendant les paquets 1 à 8**
-  (~512 octets, ~4 % de l'envoi, moins d'un dixième de seconde) laisse une puce qui ne démarre ni
-  notre code ni le chargeur ST. Il n'est pas réductible davantage (table des vecteurs, `__pre_init`
-  et routine sont déjà au minimum). Une image sans sceau ne doit jamais être envoyée : `psfw` la
-  refuse. Le sceau est contrôlé en fin de fichier ; `emu/seal.py` garantit à la construction que
-  cette fin est bien celle que calcule `__pre_init` (une image mal scellée s'effacerait d'elle-même,
-  sans dégât) ;
-- **issue manuelle** : envoyer `99 01` puis rien. Le firmware efface tout, attend 5 s, abandonne
-  (mot 0 vide) et recharge les option bytes : le chargeur ST DFU démarre. Ça ne demande qu'un
-  firmware qui répond encore à l'USB.
-- écartés à la revue : lire l'état du remap (`SYSCFG` sans horloge, voir plus haut) et une requête
-  de contrôle USB dédiée qui efface la page 0 (une requête de ce genre envoyée par erreur, par un
-  pilote ou un outil d'inventaire, détruirait le firmware ; `99 01` suffit).
+Sent through the Datel loader (in order, with no safety net). It must therefore be minimal:
+- identical USB HID, `TEST` (0x02), `0x99`;
+- `0xE0`, read-only: option bytes, ST bootloader identifier, reset flags, failure
+  counter, UID, and reading of the flash and system memory (to identify the version of the
+  ST bootloader before relying on its DFU). The remap state is not included: `SYSCFG` is
+  not clocked in this firmware (as in Datel's), so reading it would tell nothing;
+- **software safety net** (decisions in `ps_proto::boot`, tested on the Mac):
+  - failure = watchdog reset, fault (HardFault, NMI, panic) while USB is not yet
+    configured, HSI48 clock missing, or "at least 2 USB bus resets and no configuration
+    10 s after the first". With no host, or with a single reset (host that refuses the device by
+    policy: USBGuard, VM, KVM; or that suspends it), it waits indefinitely: a healthy
+    firmware must never be erased because the host does not want it;
+  - the counter (uninitialised RAM, `PSFW` marker) restarts from zero after a power cut (POR) or an
+    option byte reload (exit from an update or from the safety net);
+  - on the 3rd consecutive failure: erase page 0 then `OBL_LAUNCH`, retried until the reset
+    happens. The ST DFU bootloader then starts, recoverable from the Mac (`dfu-util`), if its
+    version allows it (7.1);
+  - the safety net erases **nothing** (plain reset) if the ST bootloader could not take over:
+    read protection level 2 (`RDPRT` = 11, bootloader disabled) or identifier at 0x1FFFF6A6
+    different from 0xA1 (0x1FFFF6A6 is the bootloader identifier, not its version: strict equality);
+  - RAM parity enabled (option byte `RAM_PARITY_CHECK` at 0): reading a byte never written
+    since power-on raises an NMI. `__pre_init` then zeroes the whole RAM before
+    returning (RM0091: initialise the whole SRAM); without this, the stack and `memcpy` would read
+    RAM that was never written and the NMI would cause a restart loop, with no USB and no safety net
+    (found by the review before the first upload; the Datel firmware is not affected: its NMI does
+    nothing). The counter, reset to zero, never exceeds 2 and the automatic safety net is out of
+    action. Parity disabled: RAM left untouched (the counter must survive). To be read through `0xE0`
+    as soon as the bootstrap is running.
+- **image check at startup** (`src/early.rs`, `ps_proto::seal`): the image ends
+  with an 8-byte seal (`SEAL` + zlib CRC32 of everything before it, added by
+  `emu/check.sh`). Before RAM is even initialised, `__pre_init` (assembly, placed right
+  after the vector table, never touching the stack) recomputes the CRC (~100 ms at 8 MHz for
+  13 KB, ~260 ms for 32 KB, estimated from the cycle count; watchdog fed at every word).
+  Seal missing or CRC wrong: if the
+  safety net is allowed (same conditions as above), it copies to RAM a self-contained routine that
+  erases page 0 then triggers `OBL_LAUNCH` → ST bootloader. Since the Datel loader writes in order,
+  this whole path (vectors, `bl __pre_init` at the start of `Reset`, `__pre_init`, routine) is in
+  place after **9 packets** out of 208: a Datel upload interrupted beyond that point (Datel loader
+  hang, §4) is recovered by unplugging and replugging the PowerSaves (the ST DFU bootloader appears:
+  0483:DF11). **One window without recovery remains: a hang during packets 1 to 8**
+  (~512 bytes, ~4 % of the upload, less than a tenth of a second) leaves a chip that starts neither
+  our code nor the ST bootloader. It cannot be reduced further (vector table, `__pre_init`
+  and routine are already minimal). An image without a seal must never be sent: `psfw`
+  refuses it. The seal is checked at the end of the file; `emu/seal.py` guarantees at build time that
+  this end is indeed the one `__pre_init` computes (a badly sealed image would erase itself,
+  with no damage);
+- **manual way out**: send `99 01` then nothing. The firmware erases everything, waits 5 s, gives up
+  (word 0 empty) and reloads the option bytes: the ST DFU bootloader starts. This only requires a
+  firmware that still responds over USB.
+- rejected during review: reading the remap state (`SYSCFG` not clocked, see above) and a dedicated
+  USB control request that erases page 0 (such a request sent by mistake, by a
+  driver or an inventory tool, would destroy the firmware; `99 01` is enough).
 
-**Ce que le filet ne garantit pas (revue n° 2).** En cas de vraie panne, le chargeur ST est la
-seule récupération possible, filet ou pas (une boucle de redémarrages n'est pas mieux) ; le filet
-ne fait qu'y arriver sans BOOT0. Deux inconnues sur ce chargeur, à lever **juste après
-l'installation du bootstrap**, avant tout autre envoi :
-- **version** : 0xA1 est l'identifiant des chargeurs F04x V10.0 *et* V10.1 ; l'USB sur PA11/PA12
-  en TSSOP20 n'est garanti qu'en V10.1 (7.1). Vider la mémoire système (0x1FFFC400–0x1FFFF7FF,
-  lisible quel que soit le niveau de protection) par `0xE0` et en tirer la version ;
-- **protection niveau 1** : en mode chargeur, la flash principale est inaccessible (une lecture
-  lève une bus error, RM0091 §3.3.1). Désassembler le démarrage du chargeur vidé pour vérifier qu'il
-  ne lit pas la flash avant d'avoir testé la protection. En niveau 1, le DFU refuse aussi l'écriture :
-  récupération = `dfu-util -a 0 -s 0x08000000:unprotect:force` (efface toute la flash et repasse en
-  niveau 0, AN2606 §16 / AN3156), puis `dfu-util -a 0 -s 0x08000000:leave -D
-  firmware/powersaves-fw/target/bootstrap.bin` (image **scellée** : une image brute sortie
-  d'objcopy s'effacerait au démarrage et ramènerait au DFU). Hôte
-  conseillé : derrière un hub USB 2.0 (défaut connu de la V10.1 avec les contrôleurs rapides).
+**What the safety net does not guarantee (review no. 2).** In a real failure, the ST bootloader is the
+only possible recovery, safety net or not (a restart loop is no better); the safety net
+only gets there without BOOT0. Two unknowns about this bootloader, to be resolved **right after
+installing the bootstrap**, before any other upload:
+- **version**: 0xA1 is the identifier of F04x bootloaders V10.0 *and* V10.1; USB on PA11/PA12
+  in TSSOP20 is only guaranteed in V10.1 (7.1). Dump the system memory (0x1FFFC400–0x1FFFF7FF,
+  readable whatever the protection level) through `0xE0` and work out the version from it;
+- **protection level 1**: in bootloader mode, the main flash is inaccessible (a read
+  raises a bus error, RM0091 §3.3.1). Disassemble the startup of the dumped bootloader to check that
+  it does not read the flash before testing the protection. At level 1, DFU also refuses writes:
+  recovery = `dfu-util -a 0 -s 0x08000000:unprotect:force` (erases the whole flash and goes back to
+  level 0, AN2606 §16 / AN3156), then `dfu-util -a 0 -s 0x08000000:leave -D
+  firmware/powersaves-fw/target/bootstrap.bin` (**sealed** image: a raw image straight out of
+  objcopy would erase itself at startup and lead back to DFU). Recommended
+  host setup: behind a USB 2.0 hub (known V10.1 issue with fast controllers).
 
-Si l'une de ces deux vérifications échoue, on ne renvoie rien par `0x99` (chaque mise à jour
-ratée mènerait au même chargeur) et on en reparle.
+If either of these two checks fails, nothing more is sent through `0x99` (every failed update
+would lead to the same bootloader) and we discuss it again.
 
-Les fonctions cartouche (SPI avec pause après `00`, bus ROM) arrivent dans le firmware n° 2, envoyé
-par notre `0x99`. L'empty check le protège d'un transfert coupé ; une image transférée en entier
-mais au code cassé (vecteurs valides) n'est rattrapée que par le filet : le firmware n° 2 garde
-donc `ps_proto::boot` (surveillance du démarrage et filet) tel quel.
+The cartridge functions (SPI with a pause after `00`, ROM bus) come in firmware no. 2, sent
+through our `0x99`. The empty check protects it from an interrupted transfer; an image transferred in
+full but with broken code (valid vectors) is only caught by the safety net: firmware no. 2 therefore
+keeps `ps_proto::boot` (startup monitoring and safety net) as is.
 
-### 7.5 Tests : chaque point vérifié par deux méthodes indépendantes
+### 7.5 Tests: each point checked by two independent methods
 
-| Quoi | Vérif 1 | Vérif 2 |
+| What | Check 1 | Check 2 |
 |---|---|---|
-| Protocole | `cargo test` sur `ps-proto` | cas tirés du comportement Datel désassemblé |
-| Mise à jour | tests du planificateur | émulation (Unicorn) de la vraie routine : coupure simulée à chaque paquet, premier mot `FFFFFFFF` jusqu'à la fin |
-| Image | script : ≤ 32 Ko, pile en RAM, vecteur de reset valide, aucun accès à `FLASH_OPTKEYR`, aucun `bl`/`blx` du chemin de mise à jour (en RAM) vers la flash | relecture du désassemblage de l'image finale |
-| USB | `firmware/hosttest` : les vrais `hid.rs` et `usbdev.rs` derrière un faux bus, réponses aux requêtes de contrôle comparées octet par octet à celles relevées dans l'image Datel (périphérique, configuration, HID, rapport, chaînes, GET_STATUS, requêtes HID, resets de bus et SET_CONFIGURATION ; constantes relues dans `fw.bin` quand il est donné) | émulation de l'init jusqu'à l'USB (`emu/trace_init.py`, trace des registres relue face à celle de Datel) |
-| Vérification au démarrage | tests de `ps_proto::seal` (CRC de référence zlib, chaque octet modifié détecté) ; `check.sh` : sceau, placement (`__pre_init` à 0x080000C0, chemin critique dans les 9 premiers paquets), aucun appel ni saut hors du code de démarrage, aucun accès à la pile, `Reset` de cortex-m-rt (figé en 0.7.7) limité à r0–r3, routine copiée autonome | émulation de `bootstrap.bin` : image complète intacte et retour de `__pre_init` (toutes protections) ; envoi Datel coupé après 9 à 200 paquets, octet abîmé, sceau absent, mot 0 à moitié écrit → page 0 effacée depuis la RAM puis `OBL_LAUNCH` ; niveau 2 ou chargeur inconnu → retour de `__pre_init`, rien d'effacé. Mutations faites à la main (pas rejouées par le script) : CRC ignorée, routine exécutée depuis la flash, `push` remis → détectées. Non modélisé : flash occupée (BSY jamais levé dans l'émulation) |
-| Filet | tests de `ps_proto::boot` (compteur, fenêtre, 2 resets minimum, filet autorisé) | émulation du vrai démarrage de `bootstrap.bin` (drapeaux de reset, RAM non initialisée préchargée, parité RAM ; avec la parité active, suivi de chaque octet de RAM : RAM entière mise à zéro, aucune lecture d'octet jamais écrit jusqu'à la boucle principale, mutations vérifiées) et du filet : page 0 seule effacée au 3e échec ; rien d'effacé en niveau 2, avec un chargeur inconnu, après POR/OBL |
-| Code | relecture | revue indépendante (faite pour `ps-proto` : 2 bloquants et 5 importants corrigés ; pour le firmware : aucun bloquant, 10 points corrigés, puis une 2e revue : 4 importants et 8 mineurs traités, voir l'historique git) |
+| Protocol | `cargo test` on `ps-proto` | cases taken from the disassembled Datel behaviour |
+| Update | planner tests | emulation (Unicorn) of the real routine: simulated power cut at each packet, first word `FFFFFFFF` until the end |
+| Image | script: ≤ 32 KB, stack in RAM, valid reset vector, no access to `FLASH_OPTKEYR`, no `bl`/`blx` from the update path (in RAM) to flash | review of the disassembly of the final image |
+| USB | `firmware/hosttest`: the real `hid.rs` and `usbdev.rs` behind a fake bus, responses to control requests compared byte by byte with those recorded from the Datel image (device, configuration, HID, report, strings, GET_STATUS, HID requests, bus resets and SET_CONFIGURATION; constants re-read from `fw.bin` when it is provided) | emulation of the init up to USB (`emu/trace_init.py`, register trace reviewed against Datel's) |
+| Startup check | `ps_proto::seal` tests (zlib reference CRC, every modified byte detected); `check.sh`: seal, placement (`__pre_init` at 0x080000C0, critical path within the first 9 packets), no call or jump outside the startup code, no stack access, cortex-m-rt `Reset` (pinned at 0.7.7) limited to r0–r3, copied routine self-contained | emulation of `bootstrap.bin`: full image intact and `__pre_init` returns (all protection levels); Datel upload cut after 9 to 200 packets, damaged byte, missing seal, half-written word 0 → page 0 erased from RAM then `OBL_LAUNCH`; level 2 or unknown bootloader → `__pre_init` returns, nothing erased. Mutations done by hand (not replayed by the script): CRC ignored, routine executed from flash, `push` put back → detected. Not modelled: busy flash (BSY never set in the emulation) |
+| Safety net | `ps_proto::boot` tests (counter, window, 2 resets minimum, safety net allowed) | emulation of the real startup of `bootstrap.bin` (reset flags, preloaded uninitialised RAM, RAM parity; with parity enabled, tracking of every RAM byte: whole RAM zeroed, no read of a never-written byte up to the main loop, mutations checked) and of the safety net: only page 0 erased on the 3rd failure; nothing erased at level 2, with an unknown bootloader, after POR/OBL |
+| Code | self-review | independent review (done for `ps-proto`: 2 blocking and 5 important issues fixed; for the firmware: no blocking issue, 10 points fixed, then a 2nd review: 4 important and 8 minor issues handled, see the git history) |
 
-Répétition générale possible : renvoyer l'image Datel elle-même par `0x99` (touche la flash : go
-explicite obligatoire).
+Possible dress rehearsal: send the Datel image itself back through `0x99` (touches the flash: explicit
+go required).
 
-**Aucun envoi tant que tout n'est pas vert, puis go explicite de Kévin juste avant.**
+**No upload until everything is green, then an explicit go from the owner just before.**
 
-### 7.6 Outil d'envoi (étape 4)
+### 7.6 Upload tool (step 4)
 
-Module `crates/powersaves/src/firmware.rs`, séparé de la liste blanche de lecture seule (son propre
-chemin d'envoi, limité à `TEST`, `0xE0` et `99`), et outil `cargo run --example psfw` :
+Module `crates/powersaves/src/firmware.rs`, separate from the read-only allowlist (its own
+send path, limited to `TEST`, `0xE0` and `99`), and tool `cargo run --example psfw`:
 
-| Commande | Effet |
+| Command | Effect |
 |---|---|
-| `psfw check <image>` | contrôle l'image (≤ 32 Ko, vecteurs, sceau, SHA-256), **n'ouvre pas la PowerSaves** |
-| `psfw info` | `TEST` puis `0xE0` : firmware Datel ou open source, protection, parité RAM, chargeur ST, compteur d'échecs, UID |
-| `psfw dump-system` | mémoire système (chargeur ST + option bytes) vers `backups/powersaves/` (open source seulement) |
-| `psfw dump-flash` | flash entière vers `backups/powersaves/` (open source seulement) |
-| `psfw flash <image> --sha <sha256> [--retour-datel <fw.bin>]` | voir ci-dessous |
+| `psfw check <image>` | checks the image (≤ 32 KB, vectors, seal, SHA-256), **does not open the PowerSaves** |
+| `psfw info` | `TEST` then `0xE0`: Datel or open source firmware, protection, RAM parity, ST bootloader, failure counter, UID |
+| `psfw dump-system` | system memory (ST bootloader + option bytes) to `backups/powersaves/` (open source only) |
+| `psfw dump-flash` | whole flash to `backups/powersaves/` (open source only) |
+| `psfw flash <image> --sha <sha256> [--datel-restore <fw.bin>]` | see below |
 
-`flash`, dans l'ordre :
-1. image contrôlée (mêmes contrôles de vecteurs que le firmware, `ps_proto::update::check_vectors`,
-   vecteurs dans le fichier lui-même), complétée en `FF` jusqu'à N × 1024 ; son SHA-256 doit
-   valoir `--sha` ; sceau valide exigé (sauf image Datel v1.55) ;
-2. demande de retirer la cartouche, de fermer tout autre programme et de rebrancher la PowerSaves
-   (état du firmware Datel remis à zéro), puis **ouverture exclusive** ;
-3. `TEST` → « App », sinon rien ne part ; identification par `0xE0` (pas de réponse = Datel,
-   revérifié par un second `TEST`) ;
-4. firmware Datel : `--retour-datel` obligatoire (SHA-256 du v1.55 vérifié, copie dans
-   `backups/powersaves/`) ; firmware open source : flash actuelle lue deux fois, comparée, sauvegardée ;
-5. confirmation : taper exactement `FLASHER <8 premiers caractères du SHA-256>` (liée à l'image) ;
-6. juste avant : réidentification (doit être le firmware affiché), 100 ms de silence ; Ctrl-C,
-   Ctrl-\, SIGTERM et fermeture du terminal (SIGHUP) ignorés, affichage de la progression qui ne
-   peut pas faire échouer l'envoi, veille empêchée (`caffeinate`) ; `99 N` (octet 1 = N, reste à zéro), pause de
-   200 ms, N × 16 paquets de 64 octets. Échec en cours d'envoi depuis Datel : message dédié, aucun
-   nouvel essai automatique ;
-7. réouverture (exclusive, jusqu'à 15 s, débranchement attendu 3 s), `TEST` → « App » (3 essais),
-   le firmware doit être celui de l'image (Datel seulement pour l'image Datel v1.55), puis pour le
-   nôtre relecture de toute l'image par `0xE0` et comparaison.
+`flash`, in order:
+1. image checked (same vector checks as the firmware, `ps_proto::update::check_vectors`,
+   vectors within the file itself), filled with `FF` up to N × 1024; its SHA-256 must
+   match `--sha`; valid seal required (except for the Datel v1.55 image);
+2. asks to remove the cartridge, close any other program and replug the PowerSaves
+   (Datel firmware state reset), then **exclusive open**;
+3. `TEST` → "App", otherwise nothing is sent; identification through `0xE0` (no response = Datel,
+   rechecked with a second `TEST`);
+4. Datel firmware: `--datel-restore` required (SHA-256 of v1.55 checked, copy placed in
+   `backups/powersaves/`); open source firmware: current flash read twice, compared, backed up;
+5. confirmation: type exactly `FLASH <first 8 characters of the SHA-256>` (tied to the image);
+6. just before: re-identification (must be the firmware displayed), 100 ms of silence; Ctrl-C,
+   Ctrl-\, SIGTERM and terminal closing (SIGHUP) ignored, progress display that cannot
+   make the upload fail, sleep prevented (`caffeinate`); `99 N` (byte 1 = N, rest zero), pause of
+   200 ms, N × 16 packets of 64 bytes. Failure during an upload from Datel: dedicated message, no
+   automatic retry;
+7. reopening (exclusive, up to 15 s, disconnection awaited for 3 s), `TEST` → "App" (3 attempts),
+   the firmware must be that of the image (Datel only for the Datel v1.55 image), then for
+   ours the whole image is read back through `0xE0` and compared.
 
-Tests sans matériel (`cargo test -p powersaves`) : un faux appareil fait tourner le vrai moteur et
-le vrai `Updater` de `ps-proto` sur une flash en mémoire, un autre imite le chargeur Datel. Envoi
-depuis Datel puis relecture, envoi par notre firmware, relecture qui détecte un octet faux, USB
-coupé (mot 0 resté vide), rien ne part sans « App » (appareil muet, second `TEST` muet, Datel au
-milieu d'une commande `0x15` d'un autre programme), réponse à `0xE0` inattendue, firmware changé
-depuis l'affichage, remplacement de Datel sans SHA complet, `99` pas pris (firmware inattendu à la
-vérification), vecteurs pointant dans le remplissage, confirmation d'une autre image refusée,
-lectures mémoire en fin de zone et hors zone, rapports identiques à `ps_proto::report::build`,
-renvoi de l'image Datel (avec `PS_DATEL_FW`).
+Tests without hardware (`cargo test -p powersaves`): a fake device runs the real engine and
+the real `Updater` from `ps-proto` on an in-memory flash, another imitates the Datel loader. Upload
+from Datel then read-back, upload through our firmware, read-back that detects a wrong byte, USB
+cut (word 0 left empty), nothing sent without "App" (silent device, silent second `TEST`, Datel in the
+middle of a `0x15` command from another program), unexpected response to `0xE0`, firmware changed
+since it was displayed, replacement of Datel without the full SHA, `99` not taken (unexpected firmware at
+verification), vectors pointing into the fill, confirmation for another image refused,
+memory reads at the end of a region and outside it, reports identical to `ps_proto::report::build`,
+sending the Datel image back (with `PS_DATEL_FW`).
 
-**Déroulé prévu du premier envoi** (chaque étape qui touche la flash : go explicite de Kévin juste
-avant) :
-1. `psfw info` : doit dire « Datel » ;
-2. `emu/check.sh <fw.bin>` tout vert (image scellée dans `firmware/powersaves-fw/target/bootstrap.bin`),
-   puis `psfw check` dessus : sceau OK, noter le SHA-256 ;
-3. Mac sur secteur, PowerSaves branchée en direct, cartouche retirée, rien d'autre qui l'utilise ;
-4. **go de Kévin**, puis `psfw flash bootstrap.bin --sha <sha> --retour-datel <fw.bin>`, lancé
-   par Kévin dans un vrai terminal (pas par un outil avec délai maximal ni dans un tube) ; les
-   sauvegardes vont dans `backups/powersaves/` à la racine du dépôt, quel que soit le dossier courant ;
-5. `psfw info` : protection, parité RAM, identifiant du chargeur ;
-6. `psfw dump-system`, puis désassemblage du chargeur ST (version, comportement en niveau 1,
-   §7.4) avant tout autre envoi.
+**Planned sequence for the first upload** (each step that touches the flash: explicit go from the owner
+just before):
+1. `psfw info`: must say "Datel";
+2. `emu/check.sh <fw.bin>` all green (sealed image in `firmware/powersaves-fw/target/bootstrap.bin`),
+   then `psfw check` on it: seal OK, note the SHA-256;
+3. Mac on mains power, PowerSaves plugged in directly, cartridge removed, nothing else using it;
+4. **go from the owner**, then `psfw flash bootstrap.bin --sha <sha> --datel-restore <fw.bin>`, run
+   by the owner in a real terminal (not by a tool with a timeout, nor in a pipe); the
+   backups go to `backups/powersaves/` at the root of the repository, whatever the current folder;
+5. `psfw info`: protection, RAM parity, bootloader identifier;
+6. `psfw dump-system`, then disassembly of the ST bootloader (version, behaviour at level 1,
+   §7.4) before any other upload.
 
-## 8. Essai réel du 9 décembre 2026 : PowerSaves perdue
+## 8. Real attempt of 9 December 2026: PowerSaves lost
 
-### 8.1 Ce que l'outil ignorait
+### 8.1 What the tool did not know
 
-Tout le travail ci-dessus vise le firmware Datel **v1.55** (bcdDevice 0x0200), le seul distribué :
-il est identique, octet pour octet (SHA-256 `17b24cbf…`), dans les logiciels PowerSaves 3DS 1.40,
-1.41, 1.42, 1.45, 1.50, 1.51, 1.55 et PAR Saves 3DS 1.28 (tous encore sur
-`powersaves3ds.maximummemory.com/download/`). Aucun de ces logiciels n'envoie `0x99`.
+All the work above targets the Datel firmware **v1.55** (bcdDevice 0x0200), the only one distributed:
+it is identical, byte for byte (SHA-256 `17b24cbf…`), in the PowerSaves 3DS software 1.40,
+1.41, 1.42, 1.45, 1.50, 1.51, 1.55 and PAR Saves 3DS 1.28 (all still on
+`powersaves3ds.maximummemory.com/download/`). None of these programs sends `0x99`.
 
-La PowerSaves de Kévin annonçait **bcdDevice 0x0220** (déjà relevé avant tout envoi) : firmware
-d'usine, jamais distribué, jamais analysé. `psfw info` ne distinguait que « Datel » / « open
-source », pas la version. **Leçon : identifier la version exacte (bcdDevice au minimum) et refuser
-tout envoi sur un firmware non analysé.**
+The owner's PowerSaves reported **bcdDevice 0x0220** (already noted before any upload): factory
+firmware, never distributed, never analysed. `psfw info` only distinguished "Datel" / "open
+source", not the version. **Lesson: identify the exact version (bcdDevice at minimum) and refuse
+any upload to a firmware that has not been analysed.**
 
-### 8.2 Envoi `99 0D` + image (bootstrap scellé, SHA-256 `5738f342…`)
+### 8.2 Sending `99 0D` + image (sealed bootstrap, SHA-256 `5738f342…`)
 
-- Le firmware 0x0220 **ignore `99 0D`** : il lit les paquets de l'image comme des commandes.
-- Les paquets 136 et 137 de l'image commencent par `0x08` (reset Datel) : premier envoi arrêté
-  après 136 (`IOHIDDeviceSetReport … not ready`), reprise (`psfw reprendre`) arrêtée après 137
-  (`Device is disconnected`). La PowerSaves redémarrait chaque fois sur son firmware intact
-  (TEST → « App » suivi de zéros, pas de réponse à `0xE0`, bcdDevice 0x0220 inchangé).
-- `psfw reprendre <image> --sha <sha> --depuis <n>` : reprise d'un envoi Datel interrompu (paquets
-  `n..=fin` seulement, rien d'autre ; `n` ≥ 10). Testée sur faux appareil, inutile ici.
+- Firmware 0x0220 **ignores `99 0D`**: it reads the image packets as commands.
+- Packets 136 and 137 of the image start with `0x08` (Datel reset): first upload stopped
+  after 136 (`IOHIDDeviceSetReport … not ready`), resumed upload (`psfw resume`) stopped after 137
+  (`Device is disconnected`). Each time, the PowerSaves restarted on its intact firmware
+  (TEST → "App" followed by zeros, no response to `0xE0`, bcdDevice 0x0220 unchanged).
+- `psfw resume <image> --sha <sha> --from <n>`: resumes an interrupted Datel upload (packets
+  `n..=end` only, nothing else; `n` ≥ 10). Tested on a fake device, useless here.
 
-### 8.3 Envoi de `99 44 46 55` (« \x99DFU », kitlith/powerslaves)
+### 8.3 Sending `99 44 46 55` ("\x99DFU", kitlith/powerslaves)
 
-Choix assumé par Kévin (appareil remplacé par la 3DS + FTP + Checkpoint), sans désassemblage
-possible du gestionnaire : un seul rapport `99 44 46 55` + 60 zéros après un TEST « App ».
-- l'appareil disparaît de l'USB ~1 s après ;
-- après débranchement / rebranchement, sur plusieurs ports : **plus rien ne s'énumère** (ni
-  1C1A:03D5, ni le chargeur ST 0483:DF11).
+A deliberate choice by the owner (device replaced by the 3DS + FTP + Checkpoint), with no way to
+disassemble the handler: a single report `99 44 46 55` + 60 zeros after a TEST "App".
+- the device disappears from USB ~1 s later;
+- after unplugging / replugging, on several ports: **nothing enumerates any more** (neither
+  1C1A:03D5, nor the ST bootloader 0483:DF11).
 
-Donc, sur le firmware 0x0220, `99 44 46 55` lance bien une mise à jour qui touche la flash, et
-rien ne la rattrape par l'USB seul. Explications possibles : effacement partiel (vecteurs encore
-là, code effacé), ou effacement total avec un chargeur ST V10.0, sans USB sur TSSOP20 (7.1).
+So, on firmware 0x0220, `99 44 46 55` does start an update that touches the flash, and
+nothing recovers it through USB alone. Possible explanations: partial erase (vectors still
+there, code erased), or total erase with an ST bootloader V10.0, without USB on TSSOP20 (7.1).
 
-### 8.4 Dernière chance
+### 8.4 Last chance
 
-BOOT0 (patte 1, `PB8-BOOT0`) au 3,3 V au branchement force le chargeur ST quel que soit le contenu
-de la flash, si `BOOT_SEL` = 1 (défaut). Utile seulement si le chargeur est en V10.1 (USB sur
-PA11/PA12 en TSSOP20) : alors `dfu-util -l` doit montrer 0483:DF11, puis récupération par 7.4
-(`unprotect:force`, puis `bootstrap.bin`). En V10.0 : pas d'USB, rien à faire par ce chemin.
+BOOT0 (pin 1, `PB8-BOOT0`) at 3.3 V when plugging in forces the ST bootloader whatever the contents
+of the flash, if `BOOT_SEL` = 1 (default). Useful only if the bootloader is V10.1 (USB on
+PA11/PA12 in TSSOP20): then `dfu-util -l` must show 0483:DF11, followed by recovery as in 7.4
+(`unprotect:force`, then `bootstrap.bin`). With V10.0: no USB, nothing can be done this way.

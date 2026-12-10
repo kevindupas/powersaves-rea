@@ -1,4 +1,4 @@
-//! Lecture rapide `0B` rembourrée sur 0x0–0x300, 60 essais, comparée au backup (lecture seule).
+//! Padded fast read `0B` over 0x0–0x300, 60 attempts, compared with the backup (read-only).
 //!
 //! cargo run --example fastprobe -- <reference.sav>
 
@@ -6,7 +6,7 @@ use powersaves::{padded_cmd, Mode, PowerSaves};
 use std::collections::HashMap;
 
 fn main() {
-    let r = std::fs::read(std::env::args().nth(1).expect("référence")).expect("référence");
+    let r = std::fs::read(std::env::args().nth(1).expect("reference")).expect("reference");
     let want = &r[..0x300];
     let mut ps = PowerSaves::open().expect("PowerSaves");
     ps.mode(Mode::Spi).expect("mode");
@@ -26,6 +26,6 @@ fn main() {
         }
         let mut v: Vec<_> = seen.into_iter().collect();
         v.sort_by(|a, b| b.1.cmp(&a.1));
-        println!("pad {pad} : {ok}/60 exactes, {shifted} décalées d'octets ; {:?}", &v[..3.min(v.len())]);
+        println!("pad {pad}: {ok}/60 exact, {shifted} shifted by whole bytes; {:?}", &v[..3.min(v.len())]);
     }
 }

@@ -1,19 +1,20 @@
-//! Lecture complète de la save d'une carte infrarouge (Noir/Blanc) par rembourrage, lecture seule.
+//! Full save read of an infrared card (Black/White) using padding, read-only.
 //!
-//! La PowerSaves ne respecte pas le délai de la puce IR après le préfixe `00` : on intercale des
-//! `FF` et environ une lecture sur 25 arrive alignée, en entier ; les autres sont du bruit.
-//! Lecture rapide `0B` (jamais de `06` décalé). Deux phases :
-//! - A : juste après `lock_writes`, commandes sans fenêtre `06` (les fenêtres d'écriture y sont
-//!   inoffensives : la FLASH n'a pas reçu Write Enable) ;
-//! - B : commandes sans fenêtre d'écriture (une fenêtre `06` y est inoffensive).
+//! The PowerSaves does not honor the IR chip's delay after the `00` prefix: we insert `FF` bytes
+//! and about one read in 25 arrives aligned, in full; the others are noise.
+//! Fast read `0B` (never a shifted `06`). Two phases:
+//! - A: right after `lock_writes`, commands without a `06` window (write windows are harmless
+//!   there: the FLASH has not received Write Enable);
+//! - B: commands without a write window (a `06` window is harmless there).
 //!
-//! La bibliothèque refuse d'elle-même toute commande qui casserait cet ordre.
-//! Chaque segment recouvre ses voisins. Il est validé vu deux fois et identique, sur le
-//! recouvrement, aux voisins déjà validés (ancrage) ; sans voisin connu, par nette majorité. Une
-//! adresse mal reçue lit parfois une autre vraie zone de la save : l'ancrage l'écarte. Tours
-//! successifs (re-verrouillage) jusqu'à ce que tous les recouvrements concordent. Le bruit (00…, 7F FF…) n'est jamais retenu.
+//! The library itself rejects any command that would break this order.
+//! Each segment overlaps its neighbors. It is validated once seen twice and identical, over the
+//! overlap, to the already validated neighbors (anchoring); with no known neighbor, by a clear
+//! majority. A wrongly received address sometimes reads another real area of the save: anchoring
+//! rules it out. Successive rounds (re-locking) until all overlaps agree. Noise (00…, 7F FF…) is
+//! never kept.
 //!
-//! cargo run --release --example irsave -- --out <dossier> [--compare <reference.sav>]
+//! cargo run --release --example irsave -- --out <directory> [--compare <reference.sav>]
 
 use powersaves::{bit_windows_safe, padded_cmd, wren_window, write_windows, Error, Mode, PowerSaves};
 use sha2::{Digest, Sha256};
@@ -33,11 +34,11 @@ fn cmd(pad: usize, a: usize) -> Vec<u8> {
     padded_cmd(pad, 0x0B, &[(a >> 16) as u8, (a >> 8) as u8, a as u8, 0xFF])
 }
 
-/// Phase où l'adresse de départ peut être lue (avec les deux rembourrages), ou aucune.
+/// Phase in which the start address can be read (with both paddings), or none.
 fn phase_of(a: usize) -> Option<Phase> {
     let c: Vec<Vec<u8>> = PADS.iter().map(|&p| cmd(p, a)).collect();
     if c.iter().all(|c| bit_windows_safe(c)) {
-        Some(Phase::A) // sûr partout : on le range en A (verrou intact)
+        Some(Phase::A) // safe everywhere: filed under A (lock intact)
     } else if c.iter().all(|c| !wren_window(c)) {
         Some(Phase::A)
     } else if c.iter().all(|c| !write_windows(c)) {
@@ -47,11 +48,11 @@ fn phase_of(a: usize) -> Option<Phase> {
     }
 }
 
-/// Recouvrement minimal entre segments voisins.
+/// Minimum overlap between neighboring segments.
 const OVERLAP: usize = 0x100;
 
-/// Segments `(début, fin, phase)` qui couvrent toute la save, chacun recouvrant le précédent
-/// d'au moins [`OVERLAP`] octets.
+/// Segments `(start, end, phase)` covering the whole save, each overlapping the previous one
+/// by at least [`OVERLAP`] bytes.
 fn plan() -> Vec<(usize, usize, Phase)> {
     let mut segs = Vec::new();
     let mut x = 0;
@@ -60,7 +61,7 @@ fn plan() -> Vec<(usize, usize, Phase)> {
         let (s, ph) = (lo..=hi)
             .rev()
             .find_map(|s| phase_of(s).map(|p| (s, p)))
-            .unwrap_or_else(|| panic!("aucun départ possible pour {x:#x}"));
+            .unwrap_or_else(|| panic!("no possible start for {x:#x}"));
         let e = (s + SEG).min(LEN);
         segs.push((s, e, ph));
         x = e;
@@ -89,20 +90,20 @@ fn main() {
             _ => {}
         }
     }
-    let reference = compare.as_ref().map(|p| fs::read(p).expect("référence"));
+    let reference = compare.as_ref().map(|p| fs::read(p).expect("reference"));
     let segs = plan();
     let na = segs.iter().filter(|s| s.2 == Phase::A).count();
-    println!("Plan : {} segments ({na} en phase A, {} en phase B)", segs.len(), segs.len() - na);
+    println!("Plan: {} segments ({na} in phase A, {} in phase B)", segs.len(), segs.len() - na);
 
     let mut ps = PowerSaves::open().expect("PowerSaves");
     let t0 = Instant::now();
     let mut total = 0usize;
-    // Données validées par segment, et si elles ont été ancrées sur un voisin.
+    // Validated data per segment, and whether it was anchored on a neighbor.
     let mut got: Vec<Option<(Vec<u8>, bool)>> = vec![None; segs.len()];
     for round in 1..=6 {
-        ps.lock_writes().expect("verrou d'écriture");
-        println!("Tour {round} : écriture verrouillée ({} × 04)", powersaves::WRDI_BURST);
-        // Phase A d'abord (verrou fermé), puis B ; chacune par adresse croissante.
+        ps.lock_writes().expect("write lock");
+        println!("Round {round}: writes locked ({} × 04)", powersaves::WRDI_BURST);
+        // Phase A first (lock closed), then B; each by increasing address.
         let mut order: Vec<usize> = (0..segs.len()).collect();
         order.sort_by_key(|&k| (segs[k].2 == Phase::B, k));
         for k in order {
@@ -110,7 +111,7 @@ fn main() {
                 continue;
             }
             let (s, e, ph) = segs[k];
-            // Voisins déjà validés qui recouvrent ce segment : (début absolu, données).
+            // Already validated neighbors that overlap this segment: (absolute start, data).
             let anchors: Vec<(usize, Vec<u8>)> = (0..segs.len())
                 .filter(|&j| j != k)
                 .filter_map(|j| {
@@ -148,17 +149,17 @@ fn main() {
                         }
                     }
                     Err(Error::Forbidden(m)) => {
-                        // Phase A après une commande à fenêtre 06 : on reverrouille au tour suivant.
-                        eprintln!("  segment {s:#x} remis au tour suivant ({m})");
+                        // Phase A after a command with a 06 window: lock again in the next round.
+                        eprintln!("  segment {s:#x} deferred to the next round ({m})");
                         break None;
                     }
                     Err(err) => {
-                        eprintln!("  ({err}, on réinitialise)");
+                        eprintln!("  ({err}, resetting)");
                         let _ = ps.mode(Mode::Spi);
                     }
                 }
                 if i >= 2000 {
-                    eprintln!("  segment {s:#x} : rien de valide en 2000 essais, remis au tour suivant");
+                    eprintln!("  segment {s:#x}: nothing valid in 2000 attempts, deferred to the next round");
                     break None;
                 }
             };
@@ -167,27 +168,27 @@ fn main() {
                 .as_ref()
                 .map(|r| match data.iter().zip(&r[s..e]).position(|(a, b)| a != b) {
                     None => "= backup".to_string(),
-                    Some(p) => format!("≠ backup en {:#x}", s + p),
+                    Some(p) => format!("≠ backup at {:#x}", s + p),
                 })
                 .unwrap_or_default();
             println!(
-                "[{:2}/{}] {ph:?} {s:#07x}–{e:#07x} : {i:4} essais, {} {diag}  ({:.0} s, verrou {})",
+                "[{:2}/{}] {ph:?} {s:#07x}–{e:#07x}: {i:4} attempts, {} {diag}  ({:.0} s, lock {})",
                 k + 1,
                 segs.len(),
-                if anchored { "ancré" } else { "majorité" },
+                if anchored { "anchored" } else { "majority" },
                 t0.elapsed().as_secs_f32(),
-                if ps.write_locked() { "fermé" } else { "ouvert" }
+                if ps.write_locked() { "closed" } else { "open" }
             );
             got[k] = Some((data, anchored));
         }
-        // Recouvrements : en cas de désaccord, on jette le segment non ancré (ou les deux).
+        // Overlaps: on disagreement, discard the unanchored segment (or both).
         let mut drop = vec![false; segs.len()];
         for k in 1..segs.len() {
             let (Some((a, aa)), Some((b, ba))) = (&got[k - 1], &got[k]) else { continue };
             let (sa, ea, _) = segs[k - 1];
             let (sb, _, _) = segs[k];
             if ea > sb && a[sb - sa..] != b[..ea - sb] {
-                eprintln!("  désaccord entre {sa:#x} et {sb:#x}");
+                eprintln!("  disagreement between {sa:#x} and {sb:#x}");
                 match (aa, ba) {
                     (true, false) => drop[k] = true,
                     (false, true) => drop[k - 1] = true,
@@ -207,20 +208,20 @@ fn main() {
             break;
         }
     }
-    assert!(got.iter().all(|g| g.is_some()), "save incomplète après 6 tours");
+    assert!(got.iter().all(|g| g.is_some()), "save incomplete after 6 rounds");
     let mut save = vec![0u8; LEN];
     for (k, g) in got.iter().enumerate() {
         let (s, e, _) = segs[k];
         save[s..e].copy_from_slice(&g.as_ref().unwrap().0);
     }
-    println!("Lu en {:.0} s, {total} lectures. SHA-256 {}", t0.elapsed().as_secs_f32(), sha(&save));
+    println!("Read in {:.0} s, {total} reads. SHA-256 {}", t0.elapsed().as_secs_f32(), sha(&save));
     if let Some(dir) = out {
-        fs::create_dir_all(&dir).expect("dossier");
+        fs::create_dir_all(&dir).expect("directory");
         let p = dir.join("irsave.sav");
-        fs::write(&p, &save).expect("écriture");
+        fs::write(&p, &save).expect("write");
         println!("  {}", p.display());
     }
     if let Some(r) = reference {
-        println!("{}", if r == save { "✅ Identique au backup Checkpoint" } else { "❌ Différent du backup Checkpoint" });
+        println!("{}", if r == save { "✅ Identical to the Checkpoint backup" } else { "❌ Different from the Checkpoint backup" });
     }
 }

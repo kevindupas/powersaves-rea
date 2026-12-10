@@ -1,5 +1,5 @@
-//! Registres utilisés, adresses et bits vérifiés dans RM0091 rev 10 (sections citées).
-//! Accès 32 bits partout (obligatoire pour les registres flash, RM0091 §3.5).
+//! Registers used, addresses and bits checked in RM0091 rev 10 (sections cited).
+//! 32-bit accesses everywhere (mandatory for the flash registers, RM0091 §3.5).
 
 #![allow(dead_code)]
 
@@ -50,7 +50,7 @@ pub mod rcc {
     pub const APB1_USB: u32 = 1 << 23;
     pub const APB1_CRS: u32 = 1 << 27;
     pub const CSR_RMVF: u32 = 1 << 24;
-    // Drapeaux de reset : voir `ps_proto::boot::rst`.
+    // Reset flags: see `ps_proto::boot::rst`.
 }
 
 /// Flash (RM0091 §3.5).
@@ -63,11 +63,11 @@ pub mod flash {
     pub const AR: u32 = BASE + 0x14;
     pub const OBR: u32 = BASE + 0x1C;
     pub const WRPR: u32 = BASE + 0x20;
-    // FLASH_OPTKEYR (0x08) volontairement absent : on ne touche jamais aux option bytes.
+    // FLASH_OPTKEYR (0x08) deliberately absent: the option bytes are never touched.
 
     pub const KEY1: u32 = 0x4567_0123;
     pub const KEY2: u32 = 0xCDEF_89AB;
-    /// Prefetch + 1 état d'attente, comme Datel.
+    /// Prefetch + 1 wait state, like Datel.
     pub const ACR_DATEL: u32 = 0x11;
     pub const SR_BSY: u32 = 1 << 0;
     pub const SR_PGERR: u32 = 1 << 2;
@@ -78,8 +78,8 @@ pub mod flash {
     pub const CR_MER: u32 = 1 << 2;
     pub const CR_STRT: u32 = 1 << 6;
     pub const CR_LOCK: u32 = 1 << 7;
-    /// Recharge les option bytes (donc l'empty check) et provoque un reset. Écrivable même flash
-    /// verrouillée (RM0091 §3.2.2).
+    /// Reloads the option bytes (hence the empty check) and causes a reset. Writable even with the
+    /// flash locked (RM0091 §3.2.2).
     pub const CR_OBL_LAUNCH: u32 = 1 << 13;
 }
 
@@ -113,13 +113,13 @@ pub mod usb {
     pub const EP1R: u32 = BASE + 0x04;
     pub const BTABLE: u32 = BASE + 0x50;
     pub const BCDR: u32 = BASE + 0x58;
-    /// Mémoire des paquets, 1024 octets, accès 16 bits (2 × 16 par mot).
+    /// Packet memory, 1024 bytes, 16-bit accesses (2 × 16 per word).
     pub const PMA: u32 = 0x4000_6000;
     pub const BCDR_DPPU: u32 = 1 << 15;
     pub const EP_CTR_RX: u32 = 1 << 15;
     pub const EP_CTR_TX: u32 = 1 << 7;
     pub const EP_STAT_RX: u32 = 0b11 << 12;
-    /// Bits recopiés tels quels à l'écriture d'EPnR (macro ST EPREG_MASK + STAT_RX).
+    /// Bits copied as is when writing EPnR (ST macro EPREG_MASK + STAT_RX).
     pub const EP_KEEP_RX: u32 = 0xBF8F;
 }
 
@@ -146,18 +146,18 @@ pub mod systick {
     pub const CSR_COUNTFLAG: u32 = 1 << 16;
 }
 
-/// System control block du Cortex-M0 (PM0215 §4.3.5).
+/// System control block of the Cortex-M0 (PM0215 §4.3.5).
 pub mod scb {
     pub const AIRCR: u32 = 0xE000_ED0C;
     pub const AIRCR_VECTKEY: u32 = 0x05FA << 16;
     pub const AIRCR_SYSRESETREQ: u32 = 1 << 2;
 }
 
-/// Mémoire système et identifiants (RM0091 §33, AN2606).
+/// System memory and identifiers (RM0091 §33, AN2606).
 pub mod sys {
-    /// Identifiant du chargeur ST (AN2606 : 0xA1 attendu sur STM32F04x).
+    /// ST bootloader ID (AN2606: 0xA1 expected on STM32F04x).
     pub const BOOTLOADER_ID: u32 = 0x1FFF_F6A6;
-    /// UID 96 bits (RM0091 §33.1).
+    /// 96-bit UID (RM0091 §33.1).
     pub const UID: u32 = 0x1FFF_F7AC;
     pub const DBGMCU_IDCODE: u32 = 0x4001_5800;
 }

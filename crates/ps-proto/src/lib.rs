@@ -1,11 +1,11 @@
-//! Logique du firmware open source de la PowerSaves, sans matériel.
+//! Logic of the open source PowerSaves firmware, hardware-free.
 //!
-//! Tout ce qui décide (lecture des rapports HID, enchaînement des commandes, mise à jour de la
-//! flash) est ici, en `no_std`, et testé sur le Mac. Le firmware ne fournit que les accès au
-//! matériel, à travers les traits [`engine::Hw`] et [`update::Flash`].
+//! Everything that makes decisions (HID report parsing, command sequencing, flash update) lives
+//! here, in `no_std`, and is tested on the development host. The firmware only provides hardware
+//! access, through the [`engine::Hw`] and [`update::Flash`] traits.
 //!
-//! Référence du comportement à reproduire : `docs/powersaves-firmware.md`, sections 4 et 6
-//! (firmware Datel v1.55 désassemblé).
+//! Reference for the behaviour to reproduce: `docs/powersaves-firmware.md`, sections 4 and 6
+//! (disassembled Datel v1.55 firmware).
 #![cfg_attr(not(test), no_std)]
 
 pub mod boot;
@@ -14,8 +14,8 @@ pub mod report;
 pub mod seal;
 pub mod update;
 
-/// Taille d'un rapport HID (entrée comme sortie), sans identifiant de rapport.
+/// Size of a HID report (input and output alike), without report ID.
 pub const REPORT: usize = 64;
 
-/// Un rapport HID de 64 octets.
+/// A 64-byte HID report.
 pub type Report = [u8; REPORT];

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 const SYS: (u32, u32) = engine::READABLE[1];
 
-/// Flash de 32 Ko en mémoire, sémantique STM32F0 (effacement à FF, demi-mots sur du vide).
+/// 32 KB in-memory flash, STM32F0 semantics (erase to FF, half-words on blank cells).
 struct MemFlash(Vec<u8>);
 
 impl Flash for MemFlash {
@@ -36,7 +36,7 @@ impl Flash for MemFlash {
     fn lock(&mut self) {}
 }
 
-/// Matériel du faux appareil : rien sur le bus, mémoire lue dans la flash ou la mémoire système.
+/// Hardware of the fake device: nothing on the bus, memory read from flash or system memory.
 struct FakeHw<'a> {
     flash: &'a [u8],
     sys: &'a [u8],
@@ -62,7 +62,7 @@ impl Hw for FakeHw<'_> {
     }
     fn delay_us(&mut self, _: u32) {}
     fn info(&mut self, out: &mut [u8]) {
-        out[0..4].copy_from_slice(&((1u32 << 14) | 0b010).to_le_bytes()); // RDP 1, parité inactive
+        out[0..4].copy_from_slice(&((1u32 << 14) | 0b010).to_le_bytes()); // RDP 1, parity inactive
         out[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         out[8] = 0xA1;
         out[10] = 0;
@@ -84,27 +84,27 @@ enum Kind {
     Ours,
 }
 
-/// Faux PowerSaves : rapports OUT reçus un à un, rapports IN en file.
+/// Fake PowerSaves: OUT reports received one by one, IN reports queued.
 struct Device {
     kind: Kind,
     flash: Vec<u8>,
     sys: Vec<u8>,
     engine: Engine,
-    /// Mise à jour en cours : (Ko restants à recevoir côté Datel, ou Updater côté nôtre).
+    /// Update in progress: (KB left to receive on the Datel side, or Updater on our side).
     datel_left: Option<usize>,
     datel_at: usize,
     updater: Option<Updater>,
-    /// La PowerSaves a redémarré (fin de mise à jour) : plus rien ne passe.
+    /// The PowerSaves has rebooted (end of update): nothing gets through anymore.
     rebooted: bool,
     inq: VecDeque<[u8; 64]>,
-    /// Tous les rapports OUT reçus (sans l'identifiant de rapport).
+    /// All OUT reports received (without the report ID).
     log: Vec<[u8; 64]>,
-    /// Coupe l'USB après ce nombre de rapports OUT.
+    /// Cuts USB after this number of OUT reports.
     cut_after: Option<usize>,
-    /// Datel : octets de suite de commande encore attendus (0x13/0x14/0x15/0x30 sur plusieurs
-    /// rapports) ; les rapports suivants partent vers la cartouche, quel que soit leur code.
+    /// Datel: command continuation bytes still expected (0x13/0x14/0x15/0x30 over several
+    /// reports); the following reports go to the cartridge, whatever their code.
     datel_cont: usize,
-    /// Réponse forcée à 0xE0 (faux firmware).
+    /// Forced response to 0xE0 (fake firmware).
     e0_reply: Option<[u8; 64]>,
 }
 
@@ -134,11 +134,11 @@ impl Device {
 
     fn out(&mut self, r: [u8; 64]) -> crate::Result<()> {
         if self.rebooted || self.cut_after.is_some_and(|n| self.log.len() >= n) {
-            return Err(crate::Error::Hid("débranchée".into()));
+            return Err(crate::Error::Hid("unplugged".into()));
         }
         self.log.push(r);
         if let Some(left) = self.datel_left {
-            // Chargeur Datel : écrit en séquence, redémarre une fois N Ko reçus.
+            // Datel loader: writes sequentially, reboots once N KB have been received.
             self.flash[self.datel_at..self.datel_at + 64].copy_from_slice(&r);
             self.datel_at += 64;
             if left - 64 == 0 {
@@ -155,7 +155,7 @@ impl Device {
                     u.finish(&mut f).unwrap();
                     self.rebooted = true;
                 }
-                Err(e) => panic!("Updater : {e:?}"),
+                Err(e) => panic!("Updater: {e:?}"),
             }
             self.flash = f.0;
             return Ok(());
@@ -211,7 +211,7 @@ impl Device {
         Ok(())
     }
 
-    /// Redémarrage après une mise à jour : le firmware écrit prend la main.
+    /// Reboot after an update: the written firmware takes over.
     fn restart_as(&mut self, kind: Kind) {
         self.kind = kind;
         self.rebooted = false;
@@ -225,8 +225,8 @@ impl Device {
 
 struct Handle(Rc<RefCell<Device>>);
 
-/// Comme `Handle`, mais refuse sans rien livrer : les écritures n° `.2` de ce handle (comptées
-/// à partir de 1), et toute écriture une fois que l'appareil a reçu `.3` paquets après le `99`.
+/// Like `Handle`, but refuses without delivering anything: the writes numbered `.2` of this handle
+/// (counted from 1), and any write once the device has received `.3` packets after the `99`.
 struct Flaky(Rc<RefCell<Device>>, usize, Vec<usize>, Option<usize>);
 
 fn after_99(d: &Device) -> Option<usize> {
@@ -249,7 +249,7 @@ impl Transport for Flaky {
 
 impl Transport for Handle {
     fn write(&mut self, report: &[u8; OUT_REPORT]) -> crate::Result<()> {
-        assert_eq!(report[0], 0, "identifiant de rapport hidapi");
+        assert_eq!(report[0], 0, "hidapi report ID");
         self.0.borrow_mut().out(report[1..].try_into().unwrap())
     }
     fn read(&mut self, buf: &mut [u8; 64], _: Duration) -> crate::Result<usize> {
@@ -267,10 +267,10 @@ fn ps(d: &Rc<RefCell<Device>>) -> PowerSaves<Handle> {
     PowerSaves::with_transport(Handle(d.clone()))
 }
 
-/// Image plausible et scellée de `len` octets (sceau compris) : vecteurs valides, contenu varié.
+/// Plausible sealed image of `len` bytes (seal included): valid vectors, varied content.
 fn image_bytes(len: usize) -> Vec<u8> {
-    // Au-delà de 32 Ko : image trop grande exprès, le sceau n'a plus d'importance.
-    assert!(len % 4 == 0 || len > 32 * 1024, "longueur {len} : le sceau serait suivi de FF");
+    // Beyond 32 KB: image too large on purpose, the seal no longer matters.
+    assert!(len % 4 == 0 || len > 32 * 1024, "length {len}: the seal would be followed by FF");
     let n = len.saturating_sub(ps_proto::seal::LEN) & !3;
     let mut v: Vec<u8> = (0..n).map(|i| (i * 31 + 7) as u8).collect();
     let words = [0x2000_1800u32, 0x0800_00C1, 0x0800_00C3, 0x0800_00C5];
@@ -287,7 +287,7 @@ fn confirm(img: &Image) -> Confirm {
     Confirm::from_typed(&img.confirmation_phrase(), img, Some(&img.sha256_hex())).unwrap()
 }
 
-/// Comme psfw : identification montrée à l'utilisateur, puis envoi.
+/// Like psfw: identification shown to the user, then send.
 fn send<T: Transport>(p: &mut PowerSaves<T>, img: &Image) -> Result<Firmware> {
     let shown = p.firmware()?;
     flash(p, img, confirm(img), &shown, |_, _| {})?;
@@ -295,7 +295,7 @@ fn send<T: Transport>(p: &mut PowerSaves<T>, img: &Image) -> Result<Firmware> {
 }
 
 #[test]
-fn image_completee_et_controlee() {
+fn image_filled_and_checked() {
     let img = Image::parse(&image_bytes(12_472)).unwrap();
     assert_eq!(img.kb(), 13);
     assert_eq!(img.bytes().len(), 13 * 1024);
@@ -306,20 +306,20 @@ fn image_completee_et_controlee() {
     assert!(Image::parse(&image_bytes(32 * 1024)).is_ok());
     assert!(Image::parse(&image_bytes(32 * 1024 + 1)).is_err());
     assert!(Image::parse(&[]).is_err());
-    // Vecteurs invalides : pile hors RAM, reset non Thumb, reset hors de l'image.
+    // Invalid vectors: stack outside RAM, non-Thumb reset, reset outside the image.
     for (i, w) in [(0, 0x2000_2000u32), (1, 0x0800_00C0), (1, 0x0800_0C01)] {
         let mut b = image_bytes(1024);
         b[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
-        assert!(Image::parse(&b).is_err(), "mot {i} = {w:#x}");
+        assert!(Image::parse(&b).is_err(), "word {i} = {w:#x}");
     }
-    // Pas un firmware du tout (une save, du texte…).
+    // Not a firmware at all (a save, some text…).
     assert!(Image::parse(&[0u8; 4096]).is_err());
-    assert!(Image::parse(b"hello world, ceci n'est pas un firmware").is_err());
+    assert!(Image::parse(b"hello world, this is not a firmware").is_err());
 }
 
 #[test]
-fn sha256_de_reference() {
-    // SHA-256 de « abc » (FIPS 180-2) : on hache bien le fichier d'origine, pas l'image complétée.
+fn reference_sha256() {
+    // SHA-256 of "abc" (FIPS 180-2): we do hash the original file, not the filled image.
     let mut raw = image_bytes(1024);
     raw.truncate(256);
     let img = Image::parse(&raw).unwrap();
@@ -336,15 +336,15 @@ fn confirmation() {
     other[100] ^= 1;
     let b = Image::parse(&other).unwrap();
     assert_ne!(a.confirmation_phrase(), b.confirmation_phrase());
-    assert!(a.confirmation_phrase().starts_with("FLASHER "));
-    for bad in ["", "oui", "FLASHER", "flasher", &a.confirmation_phrase().to_lowercase(), &b.confirmation_phrase()] {
-        assert!(Confirm::from_typed(bad, &a, None).is_err(), "« {bad} »");
+    assert!(a.confirmation_phrase().starts_with("FLASH "));
+    for bad in ["", "yes", "FLASH", "flash", &a.confirmation_phrase().to_lowercase(), &b.confirmation_phrase()] {
+        assert!(Confirm::from_typed(bad, &a, None).is_err(), "\"{bad}\"");
     }
     assert!(Confirm::from_typed(&format!("  {}\n", a.confirmation_phrase()), &a, None).is_ok());
-    // SHA attendu fourni mais différent : refusé.
+    // Expected SHA provided but different: rejected.
     assert!(Confirm::from_typed(&a.confirmation_phrase(), &a, Some(&b.sha256_hex())).is_err());
     assert!(Confirm::from_typed(&a.confirmation_phrase(), &a, Some(&a.sha256_hex().to_uppercase())).is_ok());
-    // Confirmation d'une image, envoi d'une autre : refusé avant tout envoi.
+    // Confirmation of one image, sending another: rejected before anything is sent.
     let d = Device::new(Kind::Ours);
     let shown = Firmware::Datel;
     let err = flash(&mut ps(&d), &a, confirm(&b), &shown, |_, _| {}).unwrap_err();
@@ -369,7 +369,7 @@ fn identification() {
 }
 
 #[test]
-fn niveaux_de_protection() {
+fn protection_levels() {
     let mut i = Info::parse(&{
         let mut r = [0u8; 64];
         r[..4].copy_from_slice(b"PSFW");
@@ -384,8 +384,8 @@ fn niveaux_de_protection() {
 }
 
 #[test]
-fn rien_ne_part_si_test_ne_repond_pas_app() {
-    // Appareil muet : aucune commande 99 ne doit partir.
+fn nothing_sent_if_test_does_not_reply_app() {
+    // Silent device: no 99 command must go out.
     let d = Device::new(Kind::Datel);
     d.borrow_mut().kind = Kind::Datel;
     struct Mute(Rc<RefCell<Device>>);
@@ -401,13 +401,13 @@ fn rien_ne_part_si_test_ne_repond_pas_app() {
     let img = Image::parse(&image_bytes(4096)).unwrap();
     let mut p = PowerSaves::with_transport(Mute(d.clone()));
     assert!(matches!(flash(&mut p, &img, confirm(&img), &Firmware::Datel, |_, _| {}), Err(Error::NotReady(_))));
-    assert!(d.borrow().log.iter().all(|r| r[0] != 0x99), "99 envoyé sans « App »");
+    assert!(d.borrow().log.iter().all(|r| r[0] != 0x99), "99 sent without \"App\"");
 }
 
 #[test]
-fn rapports_identiques_a_ps_proto() {
-    // Le chemin firmware et le chemin lecture seule fabriquent le même TEST, et tous deux le
-    // rapport que le firmware analyse (ps_proto::report).
+fn reports_identical_to_ps_proto() {
+    // The firmware path and the read-only path build the same TEST, and both build the report
+    // that the firmware parses (ps_proto::report).
     let d = Device::new(Kind::Ours);
     let mut p = ps(&d);
     p.request(crate::Cmd::Test, &[], 0x40).unwrap();
@@ -421,10 +421,10 @@ fn rapports_identiques_a_ps_proto() {
 }
 
 #[test]
-fn lecture_memoire() {
+fn memory_read() {
     let d = Device::new(Kind::Ours);
     let mut p = ps(&d);
-    // Lectures à cheval, en fin de zone, longueurs quelconques.
+    // Straddling reads, reads at the end of a region, arbitrary lengths.
     for (addr, len) in [(FLASH_BASE, 1), (FLASH_BASE + 3, 200), (FLASH_BASE + 0x8000 - 10, 10), (SYS.0, 57)] {
         let got = p.read_memory(addr, len, |_| {}).unwrap();
         let dev = d.borrow();
@@ -439,19 +439,19 @@ fn lecture_memoire() {
     let sys = p.dump_system_memory(|_| {}).unwrap();
     assert_eq!(sys, d.borrow().sys);
     assert_eq!(sys.len(), 0x3410);
-    // Hors zone : refusé avant tout envoi.
+    // Out of region: rejected before anything is sent.
     let n = d.borrow().log.len();
     for (addr, len) in [(0x2000_0000, 4), (FLASH_BASE + 0x8000 - 4, 8), (0x4002_2000, 4), (SYS.1, 1)] {
         assert!(matches!(p.read_memory(addr, len, |_| {}), Err(Error::NotReadable { .. })));
     }
     assert_eq!(d.borrow().log.len(), n);
-    // Firmware Datel : pas de lecture mémoire.
+    // Datel firmware: no memory read.
     let d = Device::new(Kind::Datel);
     assert!(matches!(ps(&d).read_memory(FLASH_BASE, 4, |_| {}), Err(Error::NotOurs)));
 }
 
 #[test]
-fn mise_a_jour_depuis_datel_puis_relecture() {
+fn update_from_datel_then_readback() {
     let raw = image_bytes(12_472);
     let img = Image::parse(&raw).unwrap();
     let d = Device::new(Kind::Datel);
@@ -469,19 +469,19 @@ fn mise_a_jour_depuis_datel_puis_relecture() {
         let dev = d.borrow();
         assert!(dev.rebooted);
         assert_eq!(&dev.flash[..img.bytes().len()], img.bytes());
-        // Rapport 99 : octet 1 = N, rien d'autre.
+        // 99 report: byte 1 = N, nothing else.
         let r99 = dev.log.iter().position(|r| r[0] == 0x99).unwrap();
         assert_eq!(dev.log[r99][1], 13);
         assert!(dev.log[r99][2..].iter().all(|&b| b == 0));
-        assert_eq!(dev.log.len() - r99 - 1, 13 * 16, "exactement N × 16 paquets après 99");
+        assert_eq!(dev.log.len() - r99 - 1, 13 * 16, "exactly N × 16 packets after 99");
     }
     d.borrow_mut().restart_as(Kind::Ours);
     assert!(matches!(verify(&mut ps(&d), &img, |_| {}).unwrap(), Firmware::Ours(_)));
 }
 
 #[test]
-fn mise_a_jour_par_notre_firmware() {
-    // Le vrai Updater de ps-proto reçoit les paquets : mot 0 écrit en dernier, CRC, vecteurs.
+fn update_by_our_firmware() {
+    // The real ps-proto Updater receives the packets: word 0 written last, CRC, vectors.
     let img = Image::parse(&image_bytes(9_000)).unwrap();
     let d = Device::new(Kind::Ours);
     let before = send(&mut ps(&d), &img).unwrap();
@@ -493,7 +493,7 @@ fn mise_a_jour_par_notre_firmware() {
 }
 
 #[test]
-fn relecture_detecte_une_difference() {
+fn readback_detects_a_difference() {
     let img = Image::parse(&image_bytes(3000)).unwrap();
     let d = Device::new(Kind::Ours);
     send(&mut ps(&d), &img).unwrap();
@@ -503,20 +503,20 @@ fn relecture_detecte_une_difference() {
 }
 
 #[test]
-fn transfert_coupe_erreur_remontee() {
+fn cut_transfer_error_reported() {
     let img = Image::parse(&image_bytes(4096)).unwrap();
     let d = Device::new(Kind::Ours);
     d.borrow_mut().cut_after = Some(10);
     assert!(matches!(send(&mut ps(&d), &img), Err(Error::Usb(_))));
-    // Côté appareil : mot 0 toujours vide (le firmware partira sur le chargeur ST).
+    // Device side: word 0 still blank (the firmware will go to the ST bootloader).
     assert_eq!(d.borrow().flash[..4], [0xFF; 4]);
 }
 
 #[test]
-fn renvoi_de_l_image_datel() {
-    // Remettre le firmware Datel : image de 11 Ko envoyée par notre 99 (fw.bin hors dépôt).
+fn sending_back_the_datel_image() {
+    // Restoring the Datel firmware: 11 KB image sent through our 99 (fw.bin not in the repo).
     let Ok(path) = std::env::var("PS_DATEL_FW") else {
-        eprintln!("PS_DATEL_FW absent : test sauté");
+        eprintln!("PS_DATEL_FW not set: test skipped");
         return;
     };
     let raw = std::fs::read(path).unwrap();
@@ -534,9 +534,9 @@ fn no_99(d: &Rc<RefCell<Device>>) -> bool {
 }
 
 #[test]
-fn datel_au_milieu_d_une_commande_d_un_autre_processus() {
-    // Un autre processus a laissé un 0x15 de 1000 octets en cours : notre TEST part vers la puce
-    // de save, pas de « App », rien d'autre ne part.
+fn datel_in_the_middle_of_another_process_command() {
+    // Another process left a 1000-byte 0x15 in progress: our TEST goes to the save chip, no "App",
+    // nothing else goes out.
     let d = Device::new(Kind::Datel);
     let img = Image::parse(&image_bytes(4096)).unwrap();
     d.borrow_mut().datel_cont = 1000;
@@ -544,7 +544,7 @@ fn datel_au_milieu_d_une_commande_d_un_autre_processus() {
     assert!(matches!(p.firmware(), Err(Error::NotReady(_))));
     assert!(matches!(flash(&mut p, &img, confirm(&img), &Firmware::Datel, |_, _| {}), Err(Error::NotReady(_))));
     assert!(no_99(&d));
-    // Même chose avec une commande lancée normalement par le chemin lecture seule.
+    // Same thing with a command started normally through the read-only path.
     let d = Device::new(Kind::Datel);
     let mut p = ps(&d);
     let mut r = report::build(0x15, &[0x03; 59], 0);
@@ -555,7 +555,7 @@ fn datel_au_milieu_d_une_commande_d_un_autre_processus() {
 }
 
 #[test]
-fn reponse_e0_inattendue() {
+fn unexpected_e0_response() {
     let d = Device::new(Kind::Datel);
     let mut junk = [0x42; 64];
     junk[..3].copy_from_slice(b"App");
@@ -566,8 +566,8 @@ fn reponse_e0_inattendue() {
 }
 
 #[test]
-fn second_test_muet() {
-    // Datel répond au premier TEST, ignore 0xE0, puis plus rien : pas de 99.
+fn second_test_silent() {
+    // Datel replies to the first TEST, ignores 0xE0, then nothing more: no 99.
     struct Once(Rc<RefCell<Device>>, usize);
     impl Transport for Once {
         fn write(&mut self, r: &[u8; OUT_REPORT]) -> crate::Result<()> {
@@ -593,7 +593,7 @@ fn second_test_muet() {
 }
 
 #[test]
-fn firmware_change_depuis_l_affichage() {
+fn firmware_changed_since_display() {
     let d = Device::new(Kind::Ours);
     let img = Image::parse(&image_bytes(4096)).unwrap();
     assert!(matches!(flash(&mut ps(&d), &img, confirm(&img), &Firmware::Datel, |_, _| {}), Err(Error::Changed)));
@@ -601,13 +601,13 @@ fn firmware_change_depuis_l_affichage() {
 }
 
 #[test]
-fn remplacer_datel_demande_le_sha_complet() {
+fn replacing_datel_requires_the_full_sha() {
     let d = Device::new(Kind::Datel);
     let img = Image::parse(&image_bytes(4096)).unwrap();
     let c = Confirm::from_typed(&img.confirmation_phrase(), &img, None).unwrap();
     assert!(matches!(flash(&mut ps(&d), &img, c, &Firmware::Datel, |_, _| {}), Err(Error::NeedsExpectedSha)));
     assert!(no_99(&d));
-    // Notre firmware (filet, mot 0 en dernier) : le SHA complet n'est pas exigé.
+    // Our firmware (safety net, word 0 last): the full SHA is not required.
     let d = Device::new(Kind::Ours);
     let mut p = ps(&d);
     let shown = p.firmware().unwrap();
@@ -616,15 +616,15 @@ fn remplacer_datel_demande_le_sha_complet() {
 }
 
 #[test]
-fn verify_refuse_un_99_pas_pris() {
-    // Le 99 n'a rien fait : l'appareil est toujours sous Datel, l'image est la nôtre.
+fn verify_rejects_a_99_not_taken() {
+    // The 99 did nothing: the device is still running Datel, the image is ours.
     let d = Device::new(Kind::Datel);
     let img = Image::parse(&image_bytes(4096)).unwrap();
     assert!(matches!(
         verify(&mut ps(&d), &img, |_| {}),
         Err(Error::Unexpected { expected: "open source", got: "Datel" })
     ));
-    // Et l'inverse : image Datel attendue, notre firmware trouvé.
+    // And the other way around: Datel image expected, our firmware found.
     if let Ok(path) = std::env::var("PS_DATEL_FW") {
         let datel = Image::parse(&std::fs::read(path).unwrap()).unwrap();
         assert!(datel.is_datel_v155());
@@ -634,8 +634,8 @@ fn verify_refuse_un_99_pas_pris() {
 }
 
 #[test]
-fn vecteurs_dans_le_fichier_pas_dans_le_remplissage() {
-    // Reset qui pointe après la fin du fichier (dans les FF ajoutés) : refusé.
+fn vectors_in_the_file_not_in_the_fill() {
+    // Reset pointing past the end of the file (into the added FFs): rejected.
     let mut b = image_bytes(600);
     b[4..8].copy_from_slice(&0x0800_0301u32.to_le_bytes());
     assert!(Image::parse(&b).is_err());
@@ -644,7 +644,7 @@ fn vecteurs_dans_le_fichier_pas_dans_le_remplissage() {
 }
 
 #[test]
-fn image_sans_sceau_refusee() {
+fn unsealed_image_rejected() {
     let mut raw = image_bytes(4096);
     assert!(Image::parse(&raw).unwrap().sealed());
     raw[2000] ^= 1;
@@ -659,14 +659,14 @@ fn image_sans_sceau_refusee() {
     }
 }
 
-/// Le cas réel du premier envoi : depuis Datel, l'USB refuse le paquet 137 (rien de livré), psfw
-/// s'arrête. La reprise envoie 137..=208 seulement : flash = image, redémarrage.
+/// The real case of the first transfer: from Datel, USB refuses packet 137 (nothing delivered),
+/// psfw stops. Resuming sends only 137..=208: flash = image, reboot.
 #[test]
-fn reprise_apres_paquet_refuse_depuis_datel() {
+fn resume_after_refused_packet_from_datel() {
     let img = Image::parse(&image_bytes(12_848)).unwrap();
     assert_eq!(img.kb(), 13);
     let d = Device::new(Kind::Datel);
-    // Refus du paquet 137 : 136 paquets reçus après le 99.
+    // Packet 137 refused: 136 packets received after the 99.
     let mut p = PowerSaves::with_transport(Flaky(d.clone(), 0, vec![], Some(136)));
     let shown = p.firmware().unwrap();
     let mut last = 0;
@@ -686,14 +686,14 @@ fn reprise_apres_paquet_refuse_depuis_datel() {
     let dev = d.borrow();
     assert!(dev.rebooted);
     assert_eq!(&dev.flash[..img.bytes().len()], img.bytes());
-    // Après le 99 : exactement 208 paquets, aucun TEST ni autre commande glissé dedans.
+    // After the 99: exactly 208 packets, no TEST or other command slipped in.
     let r99 = dev.log.iter().position(|r| r[0] == 0x99).unwrap();
     assert_eq!(dev.log.len() - r99 - 1, 208);
 }
 
-/// Refus passagers pendant la reprise : renvoi du même paquet, image intacte.
+/// Transient refusals while resuming: same packet sent again, image intact.
 #[test]
-fn reprise_renvoie_un_paquet_refuse() {
+fn resume_resends_a_refused_packet() {
     let img = Image::parse(&image_bytes(12_848)).unwrap();
     let d = Device::new(Kind::Datel);
     let shown = ps(&d).firmware().unwrap();
@@ -707,9 +707,9 @@ fn reprise_renvoie_un_paquet_refuse() {
     assert_eq!(&d.borrow().flash[..img.bytes().len()], img.bytes());
 }
 
-/// Trop de refus : arrêt avec l'erreur, rien d'autre envoyé.
+/// Too many refusals: stops with the error, nothing else sent.
 #[test]
-fn reprise_abandonne_apres_trop_de_refus() {
+fn resume_gives_up_after_too_many_refusals() {
     let img = Image::parse(&image_bytes(12_848)).unwrap();
     let d = Device::new(Kind::Datel);
     let mut q = PowerSaves::with_transport(Flaky(d.clone(), 0, (1..=5).collect(), None));
@@ -717,10 +717,10 @@ fn reprise_abandonne_apres_trop_de_refus() {
     assert!(d.borrow().log.is_empty());
 }
 
-/// Bornes : jamais avant le paquet 10 (chemin critique), jamais au-delà de la fin, image scellée
-/// et confirmée seulement.
+/// Bounds: never before packet 10 (critical path), never past the end, sealed and confirmed
+/// image only.
 #[test]
-fn reprise_bornes() {
+fn resume_bounds() {
     let img = Image::parse(&image_bytes(12_848)).unwrap();
     let d = Device::new(Kind::Datel);
     for from in [0, 1, 9, 209] {

@@ -1,65 +1,65 @@
-//! Suivi des démarrages ratés et filet de secours, en logique pure (doc firmware §7.4).
+//! Failed boot tracking and safety net, as pure logic (firmware doc §7.4).
 //!
-//! Le firmware lit le matériel (drapeaux de reset, option bytes, identifiant du chargeur ST,
-//! horloge) et applique les décisions prises ici.
+//! The firmware reads the hardware (reset flags, option bytes, ST bootloader ID, clock) and
+//! applies the decisions made here.
 //!
-//! Démarrage raté : reset du chien de garde, faute (HardFault, panique, NMI) avant que l'USB soit
-//! configuré, horloge HSI48 absente, ou « l'hôte a réessayé (au moins 2 resets de bus USB) sans
-//! jamais configurer » 10 s après le premier reset. Au 3e échec d'affilée, on efface la page 0 et on recharge les option bytes : le
-//! chargeur ST (DFU USB) prend la main. Le compteur vit dans une RAM non initialisée : il survit
-//! aux resets, pas à la coupure.
+//! Failed boot: watchdog reset, fault (HardFault, panic, NMI) before USB is configured, HSI48
+//! clock missing, or "the host retried (at least 2 USB bus resets) without ever configuring"
+//! 10 s after the first reset. On the 3rd failure in a row, page 0 is erased and the option bytes
+//! are reloaded: the ST bootloader (USB DFU) takes over. The counter lives in uninitialized RAM: it
+//! survives resets, not a power loss.
 
 #[cfg(test)]
 mod tests;
 
-/// Délai entre le premier reset de bus USB et la configuration attendue.
+/// Time allowed between the first USB bus reset and the expected configuration.
 pub const WINDOW_MS: u32 = 10_000;
-/// Resets de bus avant de conclure à un échec : un hôte qui n'aime pas nos descripteurs réessaie ;
-/// un hôte qui refuse l'appareil par politique (USBGuard, VM, KVM) ou qui le met en veille n'en
-/// fait qu'un. Ce dernier cas ne doit jamais déclencher le filet sur un firmware sain.
+/// Bus resets before concluding that the boot failed: a host that dislikes our descriptors retries;
+/// a host that rejects the device by policy (USBGuard, VM, KVM) or suspends it only issues one.
+/// The latter case must never trigger the safety net on a healthy firmware.
 pub const MIN_RESETS: u32 = 2;
-/// Échecs d'affilée avant le filet.
+/// Failures in a row before the safety net.
 pub const MAX_FAILURES: u32 = 3;
-/// Marque du compteur en RAM non initialisée (« PSFW »).
+/// Magic of the counter in uninitialized RAM ("PSFW").
 pub const MAGIC: u32 = 0x5053_4657;
 
-/// Drapeaux de reset, `RCC_CSR >> 24` (RM0091 §6.4.14).
+/// Reset flags, `RCC_CSR >> 24` (RM0091 §6.4.14).
 pub mod rst {
-    /// Rechargement des option bytes (`OBL_LAUNCH`).
+    /// Option byte reload (`OBL_LAUNCH`).
     pub const OBL: u32 = 1 << 1;
-    /// Mise sous tension ou chute d'alimentation.
+    /// Power-on or brown-out.
     pub const POR: u32 = 1 << 3;
-    /// Chien de garde indépendant.
+    /// Independent watchdog.
     pub const IWDG: u32 = 1 << 5;
 }
 
-/// Que faire après un échec.
+/// What to do after a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
-    /// Redémarrer.
+    /// Restart.
     Restart,
-    /// Lancer le filet (effacement de la page 0).
+    /// Run the safety net (page 0 erase).
     Net,
 }
 
-/// Compteur relu au démarrage : `None` si la marque est absente.
+/// Counter read back at boot: `None` if the magic is missing.
 #[inline(always)]
 pub fn stored(state: [u32; 2]) -> Option<u32> {
     if state[0] == MAGIC { Some(state[1]) } else { None }
 }
 
-/// `RAM_PARITY_CHECK` (FLASH_OBR bit 14) à 0 : contrôle de parité de la RAM actif.
+/// `RAM_PARITY_CHECK` (FLASH_OBR bit 14) at 0: RAM parity check enabled.
 #[inline(always)]
 pub fn ram_parity_on(obr: u32) -> bool {
     obr & (1 << 14) == 0
 }
 
-/// Compteur de départ. Remis à zéro après une coupure (POR), un rechargement des option bytes
-/// (sortie de mise à jour ou du filet) ou si la parité RAM est active : dans ce cas la RAM non
-/// initialisée n'est jamais lue (une lecture pourrait lever une erreur de parité), et le
-/// compteur ne dépasse pas 2 (reset du chien de garde puis un échec dans la même session) : le
-/// filet automatique est alors hors service.
-/// `read` n'est appelé que si la valeur mémorisée compte.
+/// Starting counter value. Reset to zero after a power loss (POR), an option byte reload (exit from
+/// an update or from the safety net) or if RAM parity is enabled: in that case the uninitialized
+/// RAM is never read (a read could raise a parity error), and the counter never exceeds 2
+/// (watchdog reset followed by one failure in the same session): the automatic safety net is then
+/// out of service.
+/// `read` is only called if the stored value matters.
 #[inline(always)]
 pub fn start_count(flags: u32, parity_on: bool, read: impl FnOnce() -> Option<u32>) -> u32 {
     if parity_on || flags & (rst::POR | rst::OBL) != 0 {
@@ -69,38 +69,38 @@ pub fn start_count(flags: u32, parity_on: bool, read: impl FnOnce() -> Option<u3
     }
 }
 
-/// Un reset du chien de garde est un échec.
+/// A watchdog reset is a failure.
 #[inline(always)]
 pub fn start_failed(flags: u32) -> bool {
     flags & rst::IWDG != 0
 }
 
-/// Enregistre un échec : nouveau compteur et suite.
+/// Records a failure: new counter value and what comes next.
 #[inline(always)]
 pub fn record(count: u32) -> (u32, Next) {
     let n = count.saturating_add(1);
     (n, if n >= MAX_FAILURES { Next::Net } else { Next::Restart })
 }
 
-/// Le filet n'efface la page 0 que si le chargeur ST pourra prendre la main : protection en
-/// lecture différente du niveau 2 (`RDPRT` = 11, chargeur désactivé, RM0091 §3.3.1) et chargeur
-/// du STM32F04x (identifiant 0xA1 à 0x1FFFF6A6, AN2606 tableau 159).
+/// The safety net only erases page 0 if the ST bootloader will be able to take over: read
+/// protection other than level 2 (`RDPRT` = 11, bootloader disabled, RM0091 §3.3.1) and STM32F04x
+/// bootloader (ID 0xA1 at 0x1FFFF6A6, AN2606 table 159).
 #[inline(always)]
 pub fn net_allowed(obr: u32, bootloader_id: u8) -> bool {
     (obr >> 1) & 0b11 != 0b11 && bootloader_id == 0xA1
 }
 
-/// Résultat de la surveillance du démarrage.
+/// Result of the boot watch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// USB configuré : le firmware marche.
+    /// USB configured: the firmware works.
     Ok,
-    /// Au moins [`MIN_RESETS`] resets de bus, et pas de configuration 10 s après le premier.
+    /// At least [`MIN_RESETS`] bus resets, and no configuration 10 s after the first one.
     Failed,
 }
 
-/// Surveillance du démarrage : fenêtre comptée à partir du premier reset de bus USB. Sans reset
-/// (pas d'hôte) ou avec un seul (hôte qui refuse l'appareil), on attend indéfiniment.
+/// Boot watch: window counted from the first USB bus reset. With no reset (no host) or only one
+/// (host that rejects the device), we wait forever.
 #[derive(Debug, Default)]
 pub struct Watch {
     reset_at: Option<u32>,
@@ -112,13 +112,13 @@ impl Watch {
         Self { reset_at: None, done: false }
     }
 
-    /// Surveillance terminée (une fois le résultat rendu).
+    /// Watch finished (once the result has been returned).
     pub fn done(&self) -> bool {
         self.done
     }
 
-    /// À appeler à chaque tour de boucle. Rend un résultat une seule fois.
-    /// `bus_resets` : nombre de resets de bus reçus depuis le démarrage.
+    /// To be called on every loop iteration. Returns a result only once.
+    /// `bus_resets`: number of bus resets received since boot.
     pub fn step(&mut self, now_ms: u32, bus_resets: u32, configured: bool) -> Option<Outcome> {
         if self.done {
             return None;
@@ -140,7 +140,7 @@ impl Watch {
     }
 }
 
-/// Une faute compte comme un échec tant que l'USB n'a pas été configuré.
+/// A fault counts as a failure as long as USB has not been configured.
 #[inline(always)]
 pub fn fault_counts(confirmed: bool) -> bool {
     !confirmed

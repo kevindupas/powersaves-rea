@@ -3,9 +3,9 @@ name = "powersaves-fw-hosttest"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Tests sur le Mac du code USB du firmware PowerSaves (descripteurs comparés à Datel)"
+description = "Host-side tests of the PowerSaves firmware USB code (descriptors compared with Datel's)"
 
-# Hors de firmware/powersaves-fw : sa config Cargo impose la cible ARM.
+# Outside firmware/powersaves-fw: its Cargo config forces the ARM target.
 [dependencies]
 ps-proto = { path = "../../crates/ps-proto" }
-usb-device = "=0.3.3"  # même version que le firmware
+usb-device = "=0.3.3"  # same version as the firmware

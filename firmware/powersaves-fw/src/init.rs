@@ -1,17 +1,17 @@
-//! Initialisation, dans l'ordre relevé sur le firmware Datel (doc firmware §6.1 et §7.1 :
-//! SystemInit 0x08000324, main 0x0800028C, trace d'émulation).
+//! Initialization, in the order observed in the Datel firmware (firmware doc §6.1 and §7.1:
+//! SystemInit 0x08000324, main 0x0800028C, emulation trace).
 
 use crate::reg::{self, crs, flash, gpio, iwdg, rcc, systick};
 
-/// Attente maximale d'un drapeau d'horloge (tours de boucle, ~10 ms à 8 MHz).
+/// Maximum wait for a clock flag (loop iterations, ~10 ms at 8 MHz).
 const CLOCK_POLLS: u32 = 20_000;
 
-/// Horloge système = HSI48 (48 MHz), comme Datel. Faux si l'oscillateur ne démarre pas.
+/// System clock = HSI48 (48 MHz), like Datel. False if the oscillator does not start.
 pub fn clock() -> bool {
-    // Le HSI 8 MHz doit rester allumé : il cadence l'effacement et la programmation de la flash
+    // The 8 MHz HSI must stay on: it clocks flash erase and programming
     // (RM0091 §3.2.2).
     reg::set(rcc::CR, rcc::CR_HSION);
-    // Prefetch + 1 état d'attente avant de passer à 48 MHz.
+    // Prefetch + 1 wait state before switching to 48 MHz.
     reg::wr(flash::ACR, flash::ACR_DATEL);
     reg::set(rcc::CR2, rcc::CR2_HSI48ON);
     if !wait(|| reg::rd(rcc::CR2) & rcc::CR2_HSI48RDY != 0) {
@@ -31,8 +31,8 @@ fn wait(mut ready: impl FnMut() -> bool) -> bool {
     false
 }
 
-/// GPIO comme Datel : PA0–7, GPIOB, GPIOC, GPIOF en analogique (PA11–14 non touchées : USB et
-/// SWD), puis PB8 à 1 **avant** de la passer en sortie (alimentation cartouche coupée, sans pic).
+/// GPIO like Datel: PA0–7, GPIOB, GPIOC, GPIOF in analog mode (PA11–14 not touched: USB and
+/// SWD), then PB8 to 1 **before** switching it to output (cartridge power off, no glitch).
 pub fn gpio() {
     reg::set(
         rcc::AHBENR,
@@ -61,11 +61,11 @@ fn analog(port: u32, pins: u16) {
     reg::clr(port + gpio::PUPDR, mode);
 }
 
-/// Horloges USB et CRS synchronisé sur le SOF USB, comme Datel (pas de remap PA11/PA12, voir
-/// doc firmware §7.1).
+/// USB clocks and CRS synchronized to the USB SOF, like Datel (no PA11/PA12 remap, see
+/// firmware doc §7.1).
 pub fn usb_clock() {
     reg::set(rcc::APB1ENR, rcc::APB1_USB);
-    reg::clr(rcc::CFGR3, rcc::CFGR3_USBSW); // USB sur HSI48
+    reg::clr(rcc::CFGR3, rcc::CFGR3_USBSW); // USB on HSI48
     reg::set(rcc::APB1ENR, rcc::APB1_CRS);
     let cfgr = reg::rd(crs::CFGR) & !crs::CFGR_SYNCSRC_MASK;
     reg::wr(crs::CFGR, cfgr | crs::CFGR_SYNCSRC_USB);
@@ -73,13 +73,13 @@ pub fn usb_clock() {
     reg::set(crs::CR, crs::CR_CEN);
 }
 
-/// Chien de garde : ~2 s (LSI ~40 kHz, /32, 2500). Impossible à arrêter ensuite.
+/// Watchdog: ~2 s (LSI ~40 kHz, /32, 2500). Cannot be stopped afterwards.
 pub fn watchdog() {
     reg::wr(iwdg::KR, iwdg::KEY_START);
     reg::wr(iwdg::KR, iwdg::KEY_ACCESS);
     reg::wr(iwdg::PR, 3);
     reg::wr(iwdg::RLR, 2500);
-    // Attente bornée de la prise en compte (SR = 0) ; sans effet sur la sûreté si elle échoue.
+    // Bounded wait for it to take effect (SR = 0); no impact on safety if it fails.
     for _ in 0..100_000 {
         if reg::rd(iwdg::SR) == 0 {
             break;
@@ -93,7 +93,7 @@ pub fn feed_watchdog() {
     reg::wr(iwdg::KR, iwdg::KEY_RELOAD);
 }
 
-/// SysTick à 1 ms (48 MHz), avec interruption.
+/// SysTick at 1 ms (48 MHz), with interrupt.
 pub fn systick() {
     reg::wr(systick::RVR, 48_000 - 1);
     reg::wr(systick::CVR, 0);

@@ -1,4 +1,4 @@
-# Contrôles de placement du code de démarrage (early.rs). Usage : early_layout.py <bin scellé>
+# Layout checks of the boot code (early.rs). Usage: early_layout.py <sealed bin>
 # <__pre_init> <__ps_net_start> <__ps_net_end> <Reset>
 import struct
 import sys
@@ -11,20 +11,20 @@ ok = True
 
 def chk(name, c):
     global ok
-    print(("OK   " if c else "ÉCHEC"), name)
+    print(("OK   " if c else "FAIL "), name)
     ok &= bool(c)
 
 
-chk("sceau : SEAL + CRC32 de l'image", d[-8:-4] == b'SEAL' and struct.unpack('<I', d[-4:])[0] == zlib.crc32(d[:-8]))
-chk(f"__pre_init {pre:#x} juste après les vecteurs", pre == 0x080000C0)
-chk(f"routine du filet {n0:#x}–{n1:#x} après __pre_init, alignée", pre < n0 < n1 and n0 % 4 == 0 and n1 % 4 == 0)
+chk("seal: SEAL + CRC32 of the image", d[-8:-4] == b'SEAL' and struct.unpack('<I', d[-4:])[0] == zlib.crc32(d[:-8]))
+chk(f"__pre_init {pre:#x} right after the vectors", pre == 0x080000C0)
+chk(f"safety net routine {n0:#x}–{n1:#x} after __pre_init, aligned", pre < n0 < n1 and n0 % 4 == 0 and n1 % 4 == 0)
 vec_rst = struct.unpack_from('<I', d, 4)[0]
-chk(f"vecteur reset {vec_rst:#x} = Reset de cortex-m-rt {rst:#x}", vec_rst == rst | 1)
-# Sur une image coupée, seule la 1re instruction de Reset (bl __pre_init, 4 octets) sert : la suite
-# et ses littéraux ne s'exécutent qu'au retour, image saine.
+chk(f"reset vector {vec_rst:#x} = cortex-m-rt Reset {rst:#x}", vec_rst == rst | 1)
+# On a truncated image, only the 1st instruction of Reset (bl __pre_init, 4 bytes) is used: the rest
+# and its literals only execute on return, with a healthy image.
 first = struct.unpack_from('<H', d, rst - 0x08000000)[0]
-chk("Reset commence par bl (BL Thumb-2, 1er demi-mot 0xF000–0xF7FF)", 0xF000 <= first <= 0xF7FF)
+chk("Reset starts with bl (BL Thumb-2, 1st half-word 0xF000–0xF7FF)", 0xF000 <= first <= 0xF7FF)
 crit = max(n1, rst + 4)
 pk = -(-(crit - 0x08000000) // 64)
-chk(f"chemin critique (vecteurs, bl de Reset, __pre_init, filet) dans les {pk} premiers paquets (≤ 9)", pk <= 9)
+chk(f"critical path (vectors, Reset's bl, __pre_init, safety net) within the first {pk} packets (≤ 9)", pk <= 9)
 sys.exit(0 if ok else 1)

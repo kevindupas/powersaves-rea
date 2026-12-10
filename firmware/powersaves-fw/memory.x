@@ -1,4 +1,4 @@
-/* STM32F042F6P6 : 32 Ko de flash, 6 Ko de RAM (DocID025832). */
+/* STM32F042F6P6: 32 KB of flash, 6 KB of RAM (DocID025832). */
 MEMORY
 {
   FLASH : ORIGIN = 0x08000000, LENGTH = 32K
