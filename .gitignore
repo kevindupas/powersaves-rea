@@ -1,8 +1,8 @@
-# Compilation
+# Build output
 target/
 __pycache__/
 
-# Saves, dumps et firmware Datel (propriétaire) : jamais dans le dépôt
+# Saves, dumps and Datel firmware (proprietary): never in the repository
 *.sav
 *.bin
 backups/
