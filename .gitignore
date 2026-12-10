@@ -1,0 +1,11 @@
+# Compilation
+target/
+__pycache__/
+
+# Saves, dumps et firmware Datel (propriétaire) : jamais dans le dépôt
+*.sav
+*.bin
+backups/
+out/
+
+.DS_Store

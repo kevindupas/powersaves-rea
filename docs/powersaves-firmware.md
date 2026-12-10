@@ -2,7 +2,9 @@
 
 Objectif : écrire un **firmware open source** pour la PowerSaves (même protocole USB, plus le délai
 après le préfixe `00` des cartes infrarouges), installable depuis l'appli comme plugin.
-Rien n'a encore été envoyé à la PowerSaves pour la flasher. Ce document est le point de départ.
+
+> Les sections 1 à 7 ont été écrites **avant** l'essai réel et portent sur le firmware v1.55. L'essai a
+> échoué et l'appareil est perdu : lire la **section 8** avant d'envoyer quoi que ce soit.
 
 ## 1. Matériel (photos de la carte, décembre 2026)
 

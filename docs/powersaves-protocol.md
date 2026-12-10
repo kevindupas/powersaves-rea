@@ -1,6 +1,8 @@
 # PowerSaves et puce de save DS : ce qu'on sait
 
-Recherche préliminaire (lecture et écriture directes de la cartouche Noir/Blanc via une Datel PowerSaves). Aucune ligne de code n'a encore été écrite.
+> Journal de recherche, écrit au fil de l'eau. Les sections 1 à 6 datent d'avant la réussite : leur conclusion (cartes infrarouges inaccessibles) est **dépassée par la section 7**, où la save complète est lue.
+
+Recherche sur la lecture et l'écriture directes d'une cartouche Noir/Blanc avec une Datel PowerSaves.
 
 Légende : ✅ **confirmé** (code source ou documentation lus) · ❓ **supposé** (à tester sur le matériel).
 
